@@ -1,0 +1,7 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+  - "prototype"
+
+minimumReleaseAgeExclude:
+  - vite@8.4.3

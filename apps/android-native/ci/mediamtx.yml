@@ -1,0 +1,70 @@
+# Disposable emulator fixture only. Never copy this config onto the family server.
+logLevel: warn
+authMethod: internal
+authInternalUsers:
+  - user: any
+    ips: [127.0.0.1]
+    permissions:
+      - action: api
+      - action: publish
+        path: live/pocket4
+      - action: read
+        path: live/pocket4
+      - action: publish
+        path: call/dad
+      - action: publish
+        path: call/home
+      - action: read
+        path: call/dad
+      - action: read
+        path: call/home
+  - user: camera-dad-ci-publish
+    pass: disposable-camera-publish
+    ips: [127.0.0.1]
+    permissions:
+      - action: publish
+        path: camera/dad
+  - user: camera-dad-ci-read
+    pass: disposable-camera-read
+    ips: [127.0.0.1]
+    permissions:
+      - action: read
+        path: camera/dad
+  - user: camera-home-ci-publish
+    pass: disposable-home-camera-publish
+    ips: [127.0.0.1]
+    permissions:
+      - action: publish
+        path: camera/home
+  - user: camera-home-ci-read
+    pass: disposable-home-camera-read
+    ips: [127.0.0.1]
+    permissions:
+      - action: read
+        path: camera/home
+api: true
+apiAddress: 127.0.0.1:19997
+rtsp: true
+rtspAddress: 127.0.0.1:18554
+rtspTransports: [tcp]
+rtmp: false
+hls: false
+srt: false
+moq: false
+webrtc: true
+webrtcAddress: 127.0.0.1:18889
+webrtcLocalUDPAddress: 127.0.0.2:18189
+webrtcIPsFromInterfaces: false
+webrtcAdditionalHosts: [10.0.2.2]
+paths:
+  live/pocket4:
+    source: publisher
+  call/dad:
+    source: publisher
+  call/home:
+    source: publisher
+
+  camera/dad:
+    source: publisher
+  camera/home:
+    source: publisher

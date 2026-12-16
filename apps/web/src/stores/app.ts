@@ -1,0 +1,1977 @@
+import {
+  AudioController,
+  AudioRecoveryController,
+  AudioSessionManager,
+  AudioTrackManager,
+  BackgroundAudioManager,
+  MediaDeviceManager,
+  MediaSession,
+  NetworkChangeObserver,
+  RTCBackgroundMonitor,
+  WhepReader,
+  buildSanitizedDiagnosticsJson,
+  detectCodecCapabilities,
+  formatCompactHealthSummary,
+  type AudioPlaybackState,
+  type AudioSessionSnapshot,
+} from "@pocketfamily/rtc-core";
+import type {
+  AudioMuteStrategy,
+  BackgroundCallLifecycleState,
+  CallHistoryEntry,
+  CallMode,
+  CallSessionSnapshot,
+  CameraFacingMode,
+  CodecCapabilitySummary,
+  DeviceInfo,
+  DiagnosticSnapshot,
+  IosAudioDiagnosticsSnapshot,
+  LogEntry,
+  MemberRole,
+  PresenceSnapshot,
+  ServerWsMessage,
+  SessionHealthSummary,
+  SessionLifecycleState,
+  StreamRole,
+} from "@pocketfamily/shared";
+import { defineStore } from "pinia";
+import { computed, ref, shallowRef } from "vue";
+import { ApiClient } from "../services/api";
+import { detectPushSupport, subscribeBrowserPush, type PushSupportInfo } from "../services/push";
+import { WeakNetworkController, type NetworkAdaptationLevel } from "../services/weak-network";
+import { SignalingWsClient } from "../services/ws-client";
+
+const THEME_STORAGE_KEY = "pf_theme_v1";
+
+export type AppTheme = "light" | "dark";
+
+export interface VideoElementBindings {
+  local: HTMLVideoElement | null;
+  peer: HTMLVideoElement | null;
+  pocket4: HTMLVideoElement | null;
+}
+
+function formatLogTime(date = new Date()): string {
+  return date.toISOString().slice(11, 23);
+}
+
+export const useAppStore = defineStore("pocketfamily", () => {
+  // --- Auth & Device ---
+  const device = ref<DeviceInfo | null>(null);
+  const authError = ref<string | null>(null);
+  const pairingBusy = ref(false);
+  const devices = ref<DeviceInfo[]>([]);
+  const currentDeviceId = ref<string | null>(null);
+
+  // --- Theme & Modals ---
+  const theme = ref<AppTheme>(loadInitialTheme());
+  const settingsOpen = ref(false);
+  const diagnosticsOpen = ref(false);
+  const toastMessage = ref<string | null>(null);
+  const sessionReplacedReason = ref<string | null>(null);
+
+  // --- Realtime Presence & Call ---
+  const wsConnected = ref(false);
+  const presence = ref<PresenceSnapshot>({
+    dadOnline: false,
+    homeOnline: false,
+    pocket4Online: false,
+    pocket4ReadySince: null,
+    activeCall: null,
+    serverTime: Date.now(),
+  });
+  const callHistory = ref<CallHistoryEntry[]>([]);
+  const callDurationSec = ref(0);
+
+  // --- Local Media Controls ---
+  const audioMuted = ref(false);
+  const audioMuteStrategy = ref<AudioMuteStrategy>("track-enabled");
+  const cameraEnabled = ref(false);
+  const cameraFacing = ref<CameraFacingMode>("user");
+  const switchingCamera = ref(false);
+  const pocket4AudioMuted = ref(true);
+  const pocket4HasAudioTrack = ref(false);
+  const pocket4UserWatchEnabled = ref(false);
+  const localPocket4InCall = ref(false);
+  const pocket4Fullscreen = ref(false);
+  const backgroundVideoPaused = ref(false);
+
+  // --- Streams (shallowRef avoids Vue proxying native MediaStream objects) ---
+  const localStream = shallowRef<MediaStream | null>(null);
+  const peerStream = shallowRef<MediaStream | null>(null);
+  const pocket4Stream = shallowRef<MediaStream | null>(null);
+
+  // --- Lifecycle & Diagnostics ---
+  const backgroundLifecycleState = ref<BackgroundCallLifecycleState>("IDLE");
+  const streamStates = ref<Record<StreamRole, SessionLifecycleState>>({
+    publish: "idle",
+    peer: "idle",
+    pocket4: "idle",
+  });
+  const snapshots = ref<Record<StreamRole, DiagnosticSnapshot | null>>({
+    publish: null,
+    peer: null,
+    pocket4: null,
+  });
+  const summaries = ref<Record<StreamRole, SessionHealthSummary | null>>({
+    publish: null,
+    peer: null,
+    pocket4: null,
+  });
+  const capabilities = ref<CodecCapabilitySummary | null>(null);
+  const recentLogs = ref<LogEntry[]>([]);
+
+  const audioSessionState = ref<AudioSessionSnapshot>({
+    supported: false,
+    type: null,
+    appliedPlayAndRecord: false,
+    lastError: null,
+    autoplayBlocked: false,
+    audioElementState: null,
+  });
+  const pocket4AudioState = ref<AudioPlaybackState>({
+    mode: "element",
+    muted: true,
+    autoplayBlocked: false,
+    audioSuspended: false,
+    lastError: null,
+  });
+
+  const networkAdaptationLevel = ref<NetworkAdaptationLevel>("normal");
+  const weakNetworkNotice = ref<string | null>(null);
+  const circuitBreakerNotice = ref<string | null>(null);
+
+  // --- Web Push ---
+  const pushSupport = ref<PushSupportInfo>(detectPushSupport());
+  const pushServerEnabled = ref(false);
+  const pushSubscribed = ref(false);
+  const pushBusy = ref(false);
+
+  // --- Non-reactive Controllers & Handles ---
+  let initialized = false;
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  let callClockTimer: ReturnType<typeof setInterval> | null = null;
+  let wakeLockSentinel: WakeLockSentinel | null = null;
+  let activeCallMediaId: string | null = null;
+  let activeCallMode: CallMode | null = null;
+  let callGeneration = 0;
+  let cameraSwitchOperation = 0;
+  let cameraRecovery: Promise<void> | null = null;
+  const cameraIntent = ref<{ callId: string; enabled: boolean } | null>(null);
+  let muteOperation = 0;
+  const locallyEndedCallId = ref<string | null>(null);
+  let retryHangupOnPresence = false;
+  let activeCallPublishHasVideo = false;
+  let activeCallPeerHasVideo = false;
+  let pausedByWeakNetwork = false;
+  const externalPausedByWeakNetwork = ref(false);
+  let lastAudioError: string | null = null;
+
+  let publishSession: MediaSession | null = null;
+  let peerSession: MediaSession | null = null;
+  let pocket4Session: MediaSession | null = null;
+  let cleanupPocket4TrackListeners: (() => void) | null = null;
+
+  let callVideos: VideoElementBindings = { local: null, peer: null, pocket4: null };
+  let homePreviewVideoEl: HTMLVideoElement | null = null;
+
+  const networkObserver = new NetworkChangeObserver();
+  const weakNetwork = new WeakNetworkController();
+  let lastWeakNetworkEvalAt = 0;
+  let weakNetworkSuppressUntil = 0;
+
+  // 1. iOS AudioSession + Persistent DOM-Independent HTMLAudioElement (Remote Peer Voice)
+  const audioSession = new AudioSessionManager({
+    onStateChange: (st) => {
+      audioSessionState.value = st;
+    },
+    onPlaybackInterrupted: (cause, detail) => {
+      if (!isInActiveCall.value) return;
+      backgroundAudio.recordInterruption(cause, detail);
+      if (!backgroundAudio.isBackgrounded) {
+        void audioRecovery.handleFailure("audio_playback_interrupted");
+      }
+    },
+    onDeviceChange: () => {
+      pushLog("system", "info", "Audio device route changed (AirPods/Bluetooth/Speaker)");
+      if (isInActiveCall.value) {
+        backgroundAudio.recordInterruption("device_change", "Audio device list changed");
+        if (!backgroundAudio.isBackgrounded) {
+          void audioRecovery.handleFailure("audio_playback_interrupted");
+        }
+      }
+    },
+    onLog: (level, msg) => pushLog("peer", level, msg),
+  });
+
+  // 2. Decoupled Microphone AudioTrackManager (never stopped by video toggles or backgrounding)
+  const audioTrackManager = new AudioTrackManager({
+    muteStrategy: audioMuteStrategy.value,
+    onTrackInterrupted: (cause, detail) => {
+      if (!isInActiveCall.value) return;
+      backgroundAudio.recordInterruption(cause, detail);
+      if (cause === "track_ended") {
+        void audioRecovery.handleFailure("audio_track_ended", "publish");
+      } else if (cause === "system_track_muted") {
+        void audioRecovery.handleFailure("audio_track_muted", "publish");
+      }
+    },
+    onTrackResumed: () => {
+      if (isInActiveCall.value && backgroundAudio.lifecycleState === "INTERRUPTED") {
+        backgroundAudio.markRecovered();
+      }
+    },
+    onLog: (level, msg) => pushLog("publish", level, msg),
+  });
+
+  // 3. Camera / Video Device Manager (uses audioTrackManager's persistent mic track!)
+  const deviceManager = new MediaDeviceManager({
+    cameraReleaseDelayMs: 150,
+    onTrackEnded: (kind) => {
+      if (kind === "video") {
+        pushLog("publish", "warn", "Local video track ended by OS/hardware");
+        void audioRecovery.handleFailure("video_track_failed", "publish");
+      }
+    },
+    onTrackMuteChanged: (kind, muted) => {
+      if (kind === "video") {
+        pushLog("publish", muted ? "warn" : "info", `Local video track hardware mute=${muted}`);
+      }
+    },
+    onLog: (level, msg) => pushLog("publish", level, msg),
+  });
+
+  // Pocket 4 solo preview audio controller (kept strictly separate from peer voice AudioSession)
+  const pocket4Audio = new AudioController({
+    onPlaybackStateChange: (st) => {
+      pocket4AudioState.value = st;
+    },
+    onLog: (level, msg) => pushLog("pocket4", level, msg),
+  });
+
+  const api = new ApiClient(() => {
+    void handleAuthLost();
+  });
+
+  const wsClient = new SignalingWsClient({
+    getAccessToken: () => api.accessToken,
+    onRefreshToken: async () => {
+      const next = await api.refreshAccessToken();
+      return next?.accessToken ?? null;
+    },
+    onAuthRevoked: () => {
+      api.setAuth(null);
+      void handleAuthLost();
+    },
+    onMessage: (msg) => handleServerMessage(msg),
+    onConnectionChange: (connected) => {
+      wsConnected.value = connected;
+      retryHangupOnPresence = connected;
+      pushLog(
+        "system",
+        connected ? "info" : "warn",
+        `Signaling WS ${connected ? "connected" : "disconnected"}`,
+      );
+      // Control Plane != Audio Plane: WS disconnect NEVER ends active call or stops audio
+      if (!connected && isInActiveCall.value && !backgroundAudio.isBackgrounded) {
+        backgroundAudio.recordInterruption("ws_disconnected", "Control WebSocket disconnected");
+      }
+    },
+  });
+
+  // 4. iOS Background Call Lifecycle Manager (7-state machine)
+  const backgroundAudio = new BackgroundAudioManager({
+    onStateChange: (next) => {
+      backgroundLifecycleState.value = next;
+    },
+    onEnterBackground: () => {
+      // Video power optimization: pause non-essential HD video & local video rendering
+      // WITHOUT touching AudioTrack, voice PeerConnections, or remote HTMLAudioElement!
+      backgroundVideoPaused.value = true;
+      if (cameraEnabled.value && activeCallPublishHasVideo) {
+        deviceManager.setVideoPaused(true);
+      }
+      void reconcileMediaSessions();
+      void iosAudioMonitor.sampleOnce();
+    },
+    onForegroundRecover: (trigger) => {
+      void (async () => {
+        await audioRecovery.runForegroundRecovery(trigger);
+        if (isInActiveCall.value) {
+          backgroundAudio.markRecovered();
+          void acquireWakeLock();
+        }
+        await iosAudioMonitor.sampleOnce();
+      })();
+    },
+    onLog: (level, msg) => pushLog("system", level, msg),
+  });
+
+  // 5. Staged Failure-Aware Audio Recovery Controller (Section 11)
+  const audioRecovery = new AudioRecoveryController(
+    {
+      inspect: () => ({
+        isForeground: !backgroundAudio.isBackgrounded,
+        audioPlaybackPaused: audioSession.needsPlaybackRecovery,
+        localAudioTrackEnded: !audioTrackManager.intentionallyDetached && audioTrackManager.hasEndedTrack(),
+        localAudioTrackSystemMuted: audioTrackManager.isSystemMuted,
+        publishPcState: publishSession?.publisher?.peerConnection?.connectionState ?? null,
+        publishIceState: publishSession?.publisher?.peerConnection?.iceConnectionState ?? null,
+        publishLifecycleState: streamStates.value.publish,
+        publishIntentionallyIdle:
+          audioTrackManager.intentionallyDetached && !deviceManager.currentStream?.getTracks().length,
+        peerPcState: peerSession?.reader?.peerConnection?.connectionState ?? null,
+        peerIceState: peerSession?.reader?.peerConnection?.iceConnectionState ?? null,
+        peerLifecycleState: streamStates.value.peer,
+        wsConnected: wsClient.isConnected,
+        videoRecoveryNeeded:
+          backgroundVideoPaused.value ||
+          (activeCall.value?.mode === "external" &&
+            presence.value.pocket4Online &&
+            myRole.value === "home" &&
+            !pocket4Session),
+      }),
+      resumeAudioElement: async () => audioSession.resumePlayback(),
+      reacquireMicrophoneAndAttach: async () => {
+        const myGen = callGeneration;
+        if (!isInActiveCall.value || backgroundAudio.isBackgrounded || audioTrackManager.intentionallyDetached) {
+          return false;
+        }
+        try {
+          const fresh = await audioTrackManager.reacquire();
+          if (myGen !== callGeneration || !isInActiveCall.value || fresh !== audioTrackManager.publishTrack) {
+            return false;
+          }
+          syncLocalPublishStream();
+          const session = publishSession;
+          const replaced = (await session?.publisher?.replaceAudioTrack(fresh)) ?? false;
+          if (myGen !== callGeneration || !isInActiveCall.value || fresh !== audioTrackManager.publishTrack) {
+            return false;
+          }
+          if (!replaced && publishSession) {
+            await publishSession.rebuild("microphone reacquired without sender");
+          }
+          return true;
+        } catch (err) {
+          if (myGen === callGeneration && !audioTrackManager.intentionallyDetached) {
+            lastAudioError = `Reacquire mic failed: ${String(err)}`;
+            pushLog("publish", "error", lastAudioError);
+          }
+          return false;
+        }
+      },
+      attemptIceRestart: (target) => {
+        if (target === "publish") {
+          return publishSession?.publisher?.attemptIceRestart() ?? false;
+        }
+        return peerSession?.reader?.attemptIceRestart() ?? false;
+      },
+      rebuildAudioSession: async (target, reason) => {
+        if (!isInActiveCall.value) return;
+        const st = streamStates.value[target];
+        if (st === "connecting" || st === "reconnecting") return;
+        if (target === "publish" && publishSession) {
+          await publishSession.rebuild(`audio-recovery:${reason}`);
+        } else if (target === "peer" && peerSession) {
+          await peerSession.rebuild(`audio-recovery:${reason}`);
+        }
+      },
+      reconnectSignalingAndSync: async () => {
+        wsClient.ensureConnected();
+        if (!isPaired.value) return;
+        try {
+          const snap = await api.getPresence();
+          presence.value = snap;
+          syncCallClock();
+          await reconcileMediaSessions();
+        } catch (err) {
+          pushLog("system", "warn", `Foreground presence sync failed: ${String(err)}`);
+        }
+      },
+      recoverVideoIndependently: async () => {
+        if (backgroundAudio.isBackgrounded || !isInActiveCall.value) return;
+        backgroundVideoPaused.value = false;
+        if (activeCallPublishHasVideo) {
+          deviceManager.setVideoPaused(!cameraEnabled.value || pausedByWeakNetwork);
+          if (cameraEnabled.value && !pausedByWeakNetwork &&
+              !deviceManager.isSwitchingCamera && deviceManager.hasEndedTrack()) {
+            await recoverEndedCamera();
+          }
+        }
+        attachLocalPreview();
+        attachPeerVideoOnly();
+        await reconcileMediaSessions();
+      },
+      onRecoveryExhausted: (reason) => {
+        lastAudioError = reason;
+        circuitBreakerNotice.value = "音频连接多次恢复未成功，点击手动重连";
+      },
+      onLog: (level, msg) => pushLog("system", level, msg),
+    },
+    {
+      iceDisconnectedGraceMs: 4000,
+      iceRestartVerifyMs: 2500,
+      maxAttempts: 5,
+    },
+  );
+
+  // 6. Section 7 & 12 iOS Audio Background Diagnostics Monitor
+  const iosAudioMonitor = new RTCBackgroundMonitor(
+    {
+      getLifecycleState: () => backgroundAudio.lifecycleState,
+      getPublishPeerConnection: () => publishSession?.publisher?.peerConnection ?? null,
+      getPeerPeerConnection: () => peerSession?.reader?.peerConnection ?? null,
+      getRemoteAudioTrack: () => peerStream.value?.getAudioTracks()[0] ?? null,
+      getAudioSession: () => audioSession,
+      getAudioTrackManager: () => audioTrackManager,
+      getLastInterruption: () => backgroundAudio.latestInterruption,
+      getReconnectCount: () =>
+        (publishSession?.publisher?.totalReconnects ?? 0) +
+        (peerSession?.reader?.totalReconnects ?? 0),
+      getLastError: () =>
+        lastAudioError ?? snapshots.value.publish?.lastError ?? snapshots.value.peer?.lastError ?? null,
+    },
+    (snap) => {
+      iosAudioDiagnostics.value = snap;
+    },
+  );
+  const iosAudioDiagnostics = ref<IosAudioDiagnosticsSnapshot>(iosAudioMonitor.snapshot);
+
+  // --- Computed ---
+  const isPaired = computed(() => Boolean(device.value));
+  const myRole = computed<MemberRole | null>(() => device.value?.role ?? null);
+  const peerRole = computed<MemberRole | null>(() =>
+    myRole.value === "dad" ? "home" : myRole.value === "home" ? "dad" : null,
+  );
+  const peerOnline = computed(() =>
+    myRole.value === "dad" ? presence.value.homeOnline : presence.value.dadOnline,
+  );
+  const activeCall = computed<CallSessionSnapshot | null>(() => {
+    const call = presence.value.activeCall;
+    return call?.id === locallyEndedCallId.value ? null : call;
+  });
+
+  const isIncomingRinging = computed(
+    () =>
+      Boolean(
+        activeCall.value &&
+          activeCall.value.status === "ringing" &&
+          activeCall.value.calleeRole === myRole.value,
+      ),
+  );
+  const isOutgoingRinging = computed(
+    () =>
+      Boolean(
+        activeCall.value &&
+          activeCall.value.status === "ringing" &&
+          activeCall.value.callerRole === myRole.value,
+      ),
+  );
+  const isInActiveCall = computed(
+    () =>
+      Boolean(
+        activeCall.value &&
+          (activeCall.value.status === "connecting" ||
+            activeCall.value.status === "active" ||
+            activeCall.value.status === "reconnecting"),
+      ),
+  );
+
+  const autoplayBlocked = computed(
+    () => activeCall.value ? audioSessionState.value.autoplayBlocked : pocket4AudioState.value.autoplayBlocked,
+  );
+
+  const isReconnectingAny = computed(() => {
+    const s = streamStates.value;
+    if (isInActiveCall.value) {
+      return (
+        s.publish === "reconnecting" ||
+        s.peer === "reconnecting" ||
+        (localPocket4InCall.value && !backgroundVideoPaused.value && s.pocket4 === "reconnecting")
+      );
+    }
+    return s.pocket4 === "reconnecting";
+  });
+
+  const peerVideoExpected = computed(() => {
+    const call = activeCall.value;
+    if (!call) return false;
+    return myRole.value === "dad" ? call.media.homeVideoEnabled : call.media.dadVideoEnabled;
+  });
+
+  const myVideoExpectedFromCall = computed(() => {
+    const call = activeCall.value;
+    if (!call) return false;
+    const intent = cameraIntent.value;
+    if (intent?.callId === call.id) return intent.enabled;
+    return serverCameraEnabled(call);
+  });
+
+  function serverCameraEnabled(call: CallSessionSnapshot): boolean {
+    return myRole.value === "dad" ? call.media.dadVideoEnabled : call.media.homeVideoEnabled;
+  }
+
+  const shouldWatchPocket4 = computed(() => {
+    if (
+      !isPaired.value ||
+      !presence.value.pocket4Online ||
+      externalPausedByWeakNetwork.value ||
+      backgroundVideoPaused.value
+    ) {
+      return false;
+    }
+    if (isInActiveCall.value) {
+      return localPocket4InCall.value;
+    }
+    return myRole.value === "home" || pocket4UserWatchEnabled.value;
+  });
+
+  // --- Helpers ---
+  function loadInitialTheme(): AppTheme {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === "light" || saved === "dark") {
+        return saved;
+      }
+      if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches) {
+        return "dark";
+      }
+    } catch {
+      // Ignore
+    }
+    return "light";
+  }
+
+  function applyTheme(next: AppTheme): void {
+    theme.value = next;
+    if (typeof document !== "undefined") {
+      document.documentElement.classList.toggle("dark", next === "dark");
+    }
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // Ignore
+    }
+  }
+
+  function toggleTheme(): void {
+    applyTheme(theme.value === "light" ? "dark" : "light");
+  }
+
+  function showToast(msg: string, durationMs = 3600): void {
+    toastMessage.value = msg;
+    if (toastTimer !== null) {
+      clearTimeout(toastTimer);
+    }
+    toastTimer = setTimeout(() => {
+      toastMessage.value = null;
+      toastTimer = null;
+    }, durationMs);
+  }
+
+  function pushLog(stream: StreamRole | "system", level: "info" | "warn" | "error", message: string): void {
+    const entry: LogEntry = {
+      ts: formatLogTime(),
+      stream,
+      level,
+      message,
+    };
+    recentLogs.value = [...recentLogs.value.slice(-149), entry];
+  }
+
+  const authedRtcFetch: typeof fetch = async (input, init) => {
+    const run = (token: string | null) => {
+      const headers = new Headers(init?.headers ?? {});
+      if (token) {
+        headers.set("Authorization", `Bearer ${token}`);
+      }
+      return fetch(input, { ...init, headers });
+    };
+
+    const auth = api.currentAuth;
+    let res = await run(auth?.accessToken ?? null);
+    if (res.status === 401 && auth && api.currentAuth?.device.id === auth.device.id) {
+      const refreshed = api.currentAuth !== auth ? api.currentAuth : await api.refreshAccessToken();
+      if (refreshed?.device.id === auth.device.id && !init?.signal?.aborted) {
+        res = await run(refreshed.accessToken);
+      } else if (api.currentAuth?.device.id === auth.device.id && !init?.signal?.aborted) {
+        // A temporary refresh failure is retryable, unlike a revoked pairing.
+        return new Response(null, { status: 503 });
+      }
+    }
+    return res;
+  };
+
+  /** Independent, opt-in video; never reconcile or replace the voice or Pocket sessions here. */
+  function createPeerPhoneCameraReader(
+    onStream: (stream: MediaStream) => void,
+    onFailure: () => void,
+  ): WhepReader | null {
+    const callId = activeCall.value?.id;
+    const peer = peerRole.value;
+    const identity = api.currentAuth?.device.id;
+    if (!isInActiveCall.value || !callId || !peer || !identity) return null;
+    const endpoint = new URL(`/api/rtc/whep/camera/${peer}`, window.location.origin);
+    const ownedSessions = new Set<string>();
+    const sameCall = () => isInActiveCall.value && activeCall.value?.id === callId && peerRole.value === peer;
+    const ownDevice = () => api.currentAuth?.device.id === identity;
+    const parse = (input: string | URL) => new URL(input, window.location.origin);
+    const cameraFetch: typeof fetch = async (input, init) => {
+      const url = parse(typeof input === "string" || input instanceof URL ? input : input.url);
+      const method = init?.method ?? "GET";
+      if (!ownDevice() || url.origin !== endpoint.origin || url.username || url.password || url.search || url.hash) {
+        return new Response(null, { status: 403 });
+      }
+      const opening = (method === "POST" || method === "OPTIONS") && url.href === endpoint.href;
+      const sessionControl = (method === "PATCH" || method === "DELETE") && ownedSessions.has(url.href);
+      if ((!opening && !sessionControl) || (method !== "DELETE" && !sameCall())) {
+        return new Response(null, { status: 409 });
+      }
+      const headers = new Headers(init?.headers);
+      if (opening) headers.set("x-pf-camera-call-id", callId);
+      const res = await authedRtcFetch(url.href, { ...init, method, headers, redirect: "error" });
+      if (method === "POST" && res.status === 201) {
+        const raw = res.headers.get("Location");
+        try {
+          if (!raw) throw new Error("Missing session");
+          const of = parse(raw);
+          if (of.origin !== endpoint.origin || of.search || of.hash || of.username || of.password
+              || !/^\/api\/rtc\/sessions\/[A-Za-z0-9_-]{1,128}$/.test(of.pathname)) throw new Error("Invalid session");
+          ownedSessions.add(of.href);
+        } catch { return new Response(null, { status: 502 }); }
+      }
+      if (method === "DELETE" && res.ok) ownedSessions.delete(url.href);
+      return res;
+    };
+    return new WhepReader({
+      endpointUrl: endpoint.href,
+      includeAudioTransceiver: false,
+      includeVideoTransceiver: true,
+      fetchImpl: cameraFetch,
+      autoReconnect: true,
+      deleteOnPageHide: true,
+      httpTimeoutMs: 8000,
+      onStreamReady: (stream) => { if (sameCall() && ownDevice()) onStream(stream); },
+      onError: ({ willRetry }) => { if (!willRetry) onFailure(); },
+    });
+  }
+
+  // --- Bootstrap & Lifecycle ---
+  async function init(): Promise<void> {
+    if (initialized) return;
+    initialized = true;
+
+    applyTheme(theme.value);
+    networkObserver.start();
+    backgroundAudio.start();
+
+    networkObserver.subscribe((evt) => {
+      if (evt.kind === "online" && isPaired.value) {
+        wsClient.ensureConnected();
+      }
+    });
+
+    void detectCodecCapabilities().then((caps) => {
+      capabilities.value = caps;
+      pushLog(
+        "system",
+        "info",
+        `Capabilities: H265_recv=${caps.webrtcH265ReceiveAdvertised}, H264_send=${caps.webrtcH264SendAdvertised}, Opus=${caps.webrtcOpusAdvertised}`,
+      );
+    });
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") {
+          if (isPaired.value && !isInActiveCall.value) {
+            wsClient.ensureConnected();
+          }
+          if (isInActiveCall.value || pocket4Fullscreen.value) {
+            void acquireWakeLock();
+          }
+        }
+      });
+    }
+
+    if (api.currentAuth) {
+      device.value = api.currentAuth.device;
+      currentDeviceId.value = api.currentAuth.device.id;
+      await startAuthenticatedSession();
+    }
+  }
+
+  async function pairDevice(code: string, displayName: string): Promise<void> {
+    pairingBusy.value = true;
+    authError.value = null;
+    try {
+      const res = await api.pairDevice(code.trim(), displayName.trim());
+      device.value = res.device;
+      currentDeviceId.value = res.device.id;
+      sessionReplacedReason.value = null;
+      pushLog("system", "info", `Paired device as ${res.device.role} (${res.device.displayName})`);
+      await startAuthenticatedSession();
+      showToast("设备配对成功");
+    } catch (err) {
+      authError.value = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      pairingBusy.value = false;
+    }
+  }
+
+  async function startAuthenticatedSession(): Promise<void> {
+    const breadcrumb = backgroundAudio.readPersistedBreadcrumb();
+    if (breadcrumb) {
+      pushLog("system", "info", `Found persisted call breadcrumb (${breadcrumb.callId}); syncing with server`);
+    }
+
+    try {
+      const [snap, history] = await Promise.all([api.getPresence(), api.getCallHistory()]);
+      presence.value = snap;
+      callHistory.value = history;
+      if (!snap.activeCall && breadcrumb) {
+        backgroundAudio.resetToIdle();
+      }
+    } catch (err) {
+      pushLog("system", "warn", `Initial sync failed: ${String(err)}`);
+    }
+
+    wsClient.connect();
+    void refreshPushStatus();
+
+    if (typeof window !== "undefined") {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("action") === "live") {
+        pocket4UserWatchEnabled.value = true;
+      }
+    }
+
+    await reconcileMediaSessions();
+  }
+
+  async function logout(): Promise<void> {
+    callGeneration += 1;
+    wsClient.disconnect();
+    audioRecovery.cancelAll();
+    backgroundAudio.markTerminated();
+    await stopAllMedia();
+    await api.logout();
+    device.value = null;
+    currentDeviceId.value = null;
+    devices.value = [];
+    callHistory.value = [];
+    settingsOpen.value = false;
+    diagnosticsOpen.value = false;
+    presence.value = {
+      dadOnline: false,
+      homeOnline: false,
+      pocket4Online: false,
+      pocket4ReadySince: null,
+      activeCall: null,
+      serverTime: Date.now(),
+    };
+  }
+
+  async function handleAuthLost(): Promise<void> {
+    callGeneration += 1;
+    wsClient.disconnect();
+    audioRecovery.cancelAll();
+    backgroundAudio.markTerminated();
+    await stopAllMedia();
+    device.value = null;
+    currentDeviceId.value = null;
+    showToast("设备授权已失效，请重新输入邀请码配对", 5000);
+  }
+
+  // --- Signaling Actions (User Gesture Entry Points) ---
+  function initiateCall(mode: CallMode): void {
+    if (!wsConnected.value) {
+      wsClient.ensureConnected();
+      showToast("正在连接服务器，请稍候再试");
+      return;
+    }
+    // Activate iOS AudioSession + singleton HTMLAudioElement inside user tap gesture
+    audioSession.activateForCall();
+    const ok = wsClient.send({ type: "call:initiate", mode });
+    if (!ok) {
+      showToast("信令通道暂未就绪");
+    }
+  }
+
+  function acceptCall(): void {
+    const call = activeCall.value;
+    if (!call) return;
+    // Activate iOS AudioSession + singleton HTMLAudioElement inside user tap gesture
+    audioSession.activateForCall();
+    wsClient.send({ type: "call:accept", callId: call.id });
+    void unlockAudioPlayback();
+  }
+
+  function rejectCall(): void {
+    const call = activeCall.value;
+    if (!call) return;
+    wsClient.send({ type: "call:reject", callId: call.id });
+  }
+
+  function cancelCall(): void {
+    const call = activeCall.value;
+    if (!call) return;
+    audioSession.deactivateCallSession();
+    wsClient.send({ type: "call:cancel", callId: call.id });
+  }
+
+  function hangupCall(): void {
+    const call = activeCall.value;
+    if (!call) return;
+    callGeneration += 1;
+    audioRecovery.cancelAll();
+    backgroundAudio.markTerminated();
+    // Do not wait for signaling acknowledgment to end the local call or release devices.
+    locallyEndedCallId.value = call.id;
+    cancelCameraSwitch();
+    retryHangupOnPresence = false;
+    audioTrackManager.stop();
+    deviceManager.release();
+    audioSession.deactivateCallSession();
+    syncCallClock();
+    void reconcileMediaSessions();
+    // The signaling client reconnects independently; presence:sync will retry this call ID.
+    wsClient.send({ type: "call:hangup", callId: call.id });
+  }
+
+  function switchCallMode(mode: CallMode): void {
+    const call = activeCall.value;
+    if (!call || call.mode === mode) return;
+    wsClient.send({ type: "call:switch_mode", callId: call.id, mode });
+  }
+
+  function syncLocalPublishStream(): void {
+    localStream.value = deviceManager.bindExternalAudioTrack(audioTrackManager.publishTrack);
+    attachLocalPreview();
+  }
+
+  async function toggleMute(): Promise<void> {
+    const call = activeCall.value;
+    if (!call || !isInActiveCall.value) return;
+
+    const gen = callGeneration;
+    const operation = ++muteOperation;
+    const muted = !audioMuted.value;
+    const isCurrent = () => operation === muteOperation && gen === callGeneration &&
+      activeCall.value?.id === call.id && isInActiveCall.value;
+    audioMuted.value = muted;
+    let attachRequested = false;
+    let attachedTo: MediaSession | null = null;
+    try {
+      const pending = audioTrackManager.setUserMuted(muted, {
+        replaceSenderAudioTrack: async (track) => {
+          if (track) attachRequested = true;
+          const session = publishSession;
+          if (!isCurrent() || !session || (track && track !== audioTrackManager.publishTrack)) {
+            return false;
+          }
+          const replaced = (await session.publisher?.replaceAudioTrack(track)) ?? false;
+          if (replaced && track) attachedTo = session;
+          return replaced;
+        },
+      });
+      if (audioTrackManager.intentionallyDetached) syncLocalPublishStream();
+      await pending;
+    } catch (err) {
+      if (!isCurrent()) return;
+      pushLog("publish", "warn", `Microphone mute transition: ${String(err)}`);
+      if (!muted && !audioTrackManager.publishTrack) {
+        audioMuted.value = true;
+        await audioTrackManager.setUserMuted(true);
+        showToast("无法恢复麦克风，已保持静音");
+      }
+    }
+    if (!isCurrent()) return;
+    syncLocalPublishStream();
+    if (!audioMuted.value && audioTrackManager.publishTrack) {
+      const session = publishSession;
+      if (!session) {
+        void reconcileMediaSessions();
+      } else if (
+        (attachRequested && attachedTo !== session) ||
+        streamStates.value.publish === "idle"
+      ) {
+        void session.rebuild("unmute with no published audio sender");
+      }
+    }
+    wsClient.send({
+      type: "call:media_state",
+      callId: call.id,
+      audioMuted: audioMuted.value,
+    });
+    void iosAudioMonitor.sampleOnce();
+  }
+
+  function setAudioMuteStrategy(strategy: AudioMuteStrategy): void {
+    if (audioMuted.value) {
+      showToast("请先取消静音再切换静音策略");
+      return;
+    }
+    audioMuteStrategy.value = strategy;
+    audioTrackManager.setMuteStrategy(strategy);
+    void iosAudioMonitor.sampleOnce();
+  }
+
+  async function toggleCamera(): Promise<void> {
+    const call = activeCall.value;
+    if (!call || !isInActiveCall.value) return;
+
+    const wantVideo = !cameraEnabled.value;
+    cameraIntent.value = { callId: call.id, enabled: wantVideo };
+    cameraEnabled.value = wantVideo;
+    pausedByWeakNetwork = false;
+
+    if (!wantVideo) {
+      cancelCameraSwitch();
+      deviceManager.releaseVideoOnly();
+      syncLocalPublishStream();
+    }
+
+    // Announce activation after capture succeeds; a pending permission prompt
+    // must not cause the other phone to rebuild its receive connection.
+    if (!wantVideo) wsClient.send({
+      type: "call:media_state",
+      callId: call.id,
+      videoEnabled: false,
+    });
+    void reconcileMediaSessions();
+  }
+
+  async function recoverEndedCamera(): Promise<void> {
+    if (cameraRecovery) return cameraRecovery;
+    const session = publishSession;
+    const gen = callGeneration;
+    if (!session) return;
+    const current = () => gen === callGeneration && publishSession === session &&
+      cameraEnabled.value && isInActiveCall.value && !backgroundAudio.isBackgrounded &&
+      !pausedByWeakNetwork;
+    const pending = (async () => {
+      const result = await deviceManager.reacquireIfEnded();
+      if (!current() || !result.reacquired) return;
+      const track = result.stream?.getVideoTracks().find((item) => item.readyState === "live");
+      if (!track) return;
+      syncLocalPublishStream();
+      // Camera-only recovery must not interrupt the healthy audio sender.
+      const attached = await session.publisher?.replaceVideoTrack(track);
+      if (!attached && current()) pushLog("publish", "warn", "Camera recovered locally; video sender unavailable");
+    })();
+    cameraRecovery = pending;
+    try {
+      await pending;
+    } finally {
+      if (cameraRecovery === pending) cameraRecovery = null;
+    }
+  }
+
+  function cancelCameraSwitch(): void {
+    cameraSwitchOperation += 1;
+    cameraRecovery = null;
+    switchingCamera.value = false;
+  }
+
+  async function flipCamera(): Promise<void> {
+    const session = publishSession;
+    if (!cameraEnabled.value || switchingCamera.value || !session || !isInActiveCall.value) return;
+    const gen = callGeneration;
+    const operation = ++cameraSwitchOperation;
+    const current = () => gen === callGeneration && operation === cameraSwitchOperation &&
+      isInActiveCall.value && publishSession === session && cameraEnabled.value;
+    switchingCamera.value = true;
+    try {
+      const nextFacing = await deviceManager.switchCamera({
+        onDetachVideoTrack: async () => {
+          if (current()) await session.publisher?.replaceVideoTrack(null);
+        },
+        onAttachVideoTrack: async (track) => {
+          if (current()) await session.publisher?.replaceVideoTrack(track);
+        },
+        onPreviewStreamUpdated: (freshStream) => {
+          if (!current()) return;
+          localStream.value = freshStream;
+          attachLocalPreview();
+        },
+      });
+      if (current()) cameraFacing.value = nextFacing;
+    } catch (err) {
+      if (current()) {
+        pushLog("publish", "error", `Camera switch failed: ${String(err)}`);
+        showToast("切换镜头失败");
+      }
+    } finally {
+      if (operation === cameraSwitchOperation) switchingCamera.value = false;
+    }
+  }
+
+  function togglePocket4Audio(): void {
+    const hasAudio = syncPocket4HasAudio();
+    if (!hasAudio) {
+      pocket4AudioMuted.value = true;
+      showToast("Pocket 4 直播流不含 WebRTC 音轨（RTMP AAC 零转码），请使用通话语音");
+      return;
+    }
+    pocket4AudioMuted.value = !pocket4AudioMuted.value;
+    const el = callVideos.pocket4 ?? homePreviewVideoEl;
+    if (el && !isInActiveCall.value) {
+      el.volume = 1;
+      el.muted = pocket4AudioMuted.value;
+    }
+    attachPocket4Stream();
+  }
+
+  function toggleCallPocket4(): void {
+    if (!isInActiveCall.value) return;
+    localPocket4InCall.value = !localPocket4InCall.value;
+    if (localPocket4InCall.value) {
+      externalPausedByWeakNetwork.value = false;
+      weakNetworkSuppressUntil = Math.max(weakNetworkSuppressUntil, Date.now() + 6_000);
+    }
+    void reconcileMediaSessions();
+  }
+
+  function toggleDadPocket4Preview(): void {
+    pocket4UserWatchEnabled.value = !pocket4UserWatchEnabled.value;
+    void reconcileMediaSessions();
+  }
+
+  function retryPocket4Watch(): void {
+    weakNetwork.reset();
+    networkAdaptationLevel.value = "normal";
+    pausedByWeakNetwork = false;
+    externalPausedByWeakNetwork.value = false;
+    weakNetworkNotice.value = null;
+    weakNetworkSuppressUntil = Date.now() + 15_000;
+    lastWeakNetworkEvalAt = 0;
+    if (cameraEnabled.value && !backgroundVideoPaused.value) {
+      deviceManager.setVideoPaused(false);
+    }
+    if (pocket4Session) {
+      void pocket4Session.rebuild("manual retry");
+    } else {
+      void reconcileMediaSessions();
+    }
+  }
+
+  async function unlockAudioPlayback(): Promise<void> {
+    if (activeCall.value) await audioSession.resumePlayback(true);
+    else await pocket4Audio.resumeFromUserGesture();
+    void iosAudioMonitor.sampleOnce();
+  }
+
+  function manualRebuildAll(): void {
+    circuitBreakerNotice.value = null;
+    if (publishSession) void publishSession.rebuild("manual rebuild");
+    if (peerSession) void peerSession.rebuild("manual rebuild");
+    if (pocket4Session) void pocket4Session.rebuild("manual rebuild");
+    showToast("正在重新连接音视频通道...");
+  }
+
+  // --- Server WS Event Handler ---
+  function handleServerMessage(msg: ServerWsMessage): void {
+    switch (msg.type) {
+      case "presence:sync":
+        presence.value = msg.presence;
+        if (retryHangupOnPresence) {
+          retryHangupOnPresence = false;
+          const call = activeCall.value;
+          const intent = cameraIntent.value;
+          if (call && isInActiveCall.value && intent?.callId === call.id &&
+              (!intent.enabled || activeCallPublishHasVideo) &&
+              serverCameraEnabled(call) !== intent.enabled) {
+            wsClient.send({ type: "call:media_state", callId: call.id, videoEnabled: intent.enabled });
+          }
+          const callId = locallyEndedCallId.value;
+          if (callId && msg.presence.activeCall?.id === callId) {
+            wsClient.send({ type: "call:hangup", callId });
+          }
+        }
+        syncCallClock();
+        void reconcileMediaSessions();
+        break;
+      case "call:state":
+        presence.value = {
+          ...presence.value,
+          activeCall: msg.call,
+        };
+        syncCallClock();
+        void reconcileMediaSessions();
+        break;
+      case "call:ended":
+        if (presence.value.activeCall && presence.value.activeCall.id !== msg.call.id) break;
+        cameraIntent.value = null;
+        callGeneration += 1;
+        presence.value = {
+          ...presence.value,
+          activeCall: null,
+        };
+        audioRecovery.cancelAll();
+        backgroundAudio.markTerminated();
+        if (activeCallMediaId === null) {
+          // Outgoing call rejected/timed out before media started -> restore audioSession="auto"
+          audioSession.deactivateCallSession();
+        }
+        syncCallClock();
+        void reconcileMediaSessions();
+        void refreshCallHistory();
+        if (msg.call.endReason === "rejected") {
+          showToast("对方暂时不方便接听");
+        } else if (msg.call.endReason === "timeout") {
+          showToast("无人接听");
+        } else if (msg.call.endReason === "cancelled") {
+          showToast("通话已取消");
+        } else if (msg.call.endReason === "peer_disconnected") {
+          showToast("通话会话已超时结束");
+        }
+        break;
+      case "session:replaced":
+        if (msg.reason.toLowerCase().includes("revoked")) {
+          api.setAuth(null);
+          void handleAuthLost();
+          break;
+        }
+        sessionReplacedReason.value = "同一角色已在其他设备上线，当前页面已暂停通话";
+        audioRecovery.cancelAll();
+        backgroundAudio.markTerminated();
+        void stopAllMedia();
+        break;
+      case "error":
+        showToast(msg.message);
+        pushLog("system", "warn", `Server error [${msg.code}]: ${msg.message}`);
+        break;
+      case "pong":
+        break;
+    }
+  }
+
+  function syncCallClock(): void {
+    const call = activeCall.value;
+    if (call && call.answeredAt && isInActiveCall.value) {
+      const update = () => {
+        if (activeCall.value?.answeredAt) {
+          callDurationSec.value = Math.max(
+            0,
+            Math.floor((Date.now() - activeCall.value.answeredAt) / 1000),
+          );
+        }
+      };
+      update();
+      if (callClockTimer === null) {
+        callClockTimer = setInterval(update, 1000);
+      }
+    } else {
+      if (callClockTimer !== null) {
+        clearInterval(callClockTimer);
+        callClockTimer = null;
+      }
+      callDurationSec.value = 0;
+    }
+  }
+
+  // --- Media Session Reconciliation (Audio / Video Strictly Decoupled) ---
+  let reconcileQueue: Promise<void> = Promise.resolve();
+
+  function reconcileMediaSessions(): Promise<void> {
+    reconcileQueue = reconcileQueue.then(doReconcileMediaSessions, doReconcileMediaSessions);
+    return reconcileQueue;
+  }
+
+  async function doReconcileMediaSessions(): Promise<void> {
+    const call = activeCall.value;
+    const role = myRole.value;
+    const other = peerRole.value;
+
+    if (!role || !other) {
+      await stopAllMedia();
+      return;
+    }
+
+    // 1. Reconcile Call Sessions (publish + peer)
+    if (call && isInActiveCall.value) {
+      const wantMyVideo = myVideoExpectedFromCall.value;
+      const wantPeerVideo = peerVideoExpected.value;
+      const isNewCall = activeCallMediaId !== call.id;
+
+      if (isNewCall) {
+        callGeneration += 1;
+        const myGen = callGeneration;
+        activeCallMediaId = call.id;
+        activeCallMode = call.mode;
+        audioMuted.value = false;
+        cameraEnabled.value = wantMyVideo;
+        // Local-only Pocket 4 view in call: auto-enabled ONLY for Home on an "external" call;
+        // Dad stays audio-only by default (saves cellular data), and either peer can toggle locally!
+        localPocket4InCall.value =
+          call.mode === "external" && (role === "home" || pocket4UserWatchEnabled.value);
+        pocket4AudioMuted.value = true;
+        pausedByWeakNetwork = false;
+        externalPausedByWeakNetwork.value = false;
+        backgroundVideoPaused.value =
+          typeof document !== "undefined" && document.visibilityState === "hidden";
+        lastAudioError = null;
+        weakNetwork.reset();
+        networkAdaptationLevel.value = "normal";
+        weakNetworkNotice.value = null;
+        circuitBreakerNotice.value = null;
+        lastWeakNetworkEvalAt = 0;
+        weakNetworkSuppressUntil = Date.now() + 8_000;
+
+        audioSession.activateForCall();
+        audioRecovery.arm();
+        backgroundAudio.markConnecting({ callId: call.id, mode: call.mode, role });
+        iosAudioMonitor.start(2000);
+        void acquireWakeLock();
+
+        // Receiving must not wait for the user's camera/microphone permission prompt.
+        await startOrUpgradePeerSession(other, wantPeerVideo, myGen);
+        if (myGen !== callGeneration || !isInActiveCall.value) return;
+        await startOrUpgradePublishSession(wantMyVideo, myGen);
+      } else {
+        const myGen = callGeneration;
+        const modeChanged = activeCallMode !== call.mode;
+        activeCallMode = call.mode;
+        if (modeChanged) {
+          weakNetwork.reset();
+          networkAdaptationLevel.value = "normal";
+          weakNetworkNotice.value = null;
+          pausedByWeakNetwork = false;
+          externalPausedByWeakNetwork.value = false;
+          lastWeakNetworkEvalAt = 0;
+          weakNetworkSuppressUntil = Date.now() + 8_000;
+        }
+
+        if (!publishSession && !audioTrackManager.intentionallyDetached) {
+          await startOrUpgradePublishSession(wantMyVideo, myGen);
+        }
+        if (myGen !== callGeneration || !isInActiveCall.value) return;
+
+        // Reconcile each peer's phone camera strictly from per-role media flags:
+        // opening one phone's camera or viewing Pocket 4 NEVER forces the other phone's camera on.
+        if (wantMyVideo && !activeCallPublishHasVideo) {
+          cameraEnabled.value = true;
+          await startOrUpgradePublishSession(true, myGen);
+        } else if (!wantMyVideo && activeCallPublishHasVideo) {
+          cameraEnabled.value = false;
+          await startOrUpgradePublishSession(false, myGen);
+        } else if (activeCallPublishHasVideo) {
+          cameraEnabled.value = wantMyVideo;
+          deviceManager.setVideoPaused(
+            !wantMyVideo || pausedByWeakNetwork || backgroundVideoPaused.value,
+          );
+        }
+
+        if (myGen !== callGeneration || !isInActiveCall.value) return;
+        if (wantPeerVideo && !activeCallPeerHasVideo) {
+          await startOrUpgradePeerSession(other, true, myGen);
+        } else if (!wantPeerVideo && activeCallPeerHasVideo) {
+          await startOrUpgradePeerSession(other, false, myGen);
+        }
+      }
+    } else if (activeCallMediaId !== null) {
+      activeCallMediaId = null;
+      activeCallMode = null;
+      localPocket4InCall.value = false;
+      weakNetwork.reset();
+      networkAdaptationLevel.value = "normal";
+      weakNetworkNotice.value = null;
+      circuitBreakerNotice.value = null;
+      pausedByWeakNetwork = false;
+      externalPausedByWeakNetwork.value = false;
+      backgroundVideoPaused.value = false;
+      audioRecovery.cancelAll();
+      iosAudioMonitor.stop();
+      await stopCallMediaOnly();
+      if (backgroundAudio.lifecycleState !== "TERMINATED") {
+        backgroundAudio.resetToIdle();
+      }
+      if (!pocket4Fullscreen.value) {
+        await releaseWakeLock();
+      }
+    }
+
+    // 2. Reconcile Independent Pocket 4 Session (decoupled from CallSession & paused in background!)
+    if (shouldWatchPocket4.value) {
+      if (!pocket4Session) {
+        await startPocket4Session();
+      }
+    } else if (pocket4Session) {
+      await stopPocket4Session();
+    }
+  }
+
+  /**
+   * Acquires persistent microphone via AudioTrackManager (never stopped when video toggles!)
+   * and acquires/releases camera video independently via MediaDeviceManager.
+   */
+  async function startOrUpgradePublishSession(
+    withVideo: boolean,
+    expectedGen = callGeneration,
+  ): Promise<void> {
+    const role = myRole.value;
+    if (!role || expectedGen !== callGeneration || !isInActiveCall.value) return;
+
+    const previous = publishSession;
+
+    // The audio owner is the sole source of the microphone, even on mode changes.
+    if (!audioTrackManager.intentionallyDetached) {
+      try {
+        await audioTrackManager.acquire();
+      } catch (err) {
+        if (expectedGen !== callGeneration || !isInActiveCall.value) return;
+        if (!audioTrackManager.intentionallyDetached) {
+          lastAudioError = `Microphone capture failed: ${String(err)}`;
+          pushLog("publish", "error", lastAudioError);
+          showToast("无法访问麦克风，请检查浏览器权限");
+          return;
+        }
+      }
+    }
+    if (expectedGen !== callGeneration || !isInActiveCall.value) return;
+    syncLocalPublishStream();
+
+    // Camera capture is independent. Never re-bind a microphone saved before an await.
+    let hasVideo = withVideo && myVideoExpectedFromCall.value;
+    if (hasVideo) {
+      try {
+        await deviceManager.acquireVideoOnly("480p", cameraFacing.value);
+        if (expectedGen !== callGeneration || !isInActiveCall.value) return;
+        if (!myVideoExpectedFromCall.value) {
+          deviceManager.releaseVideoOnly();
+          if (previous) return;
+          hasVideo = false;
+        } else if (backgroundVideoPaused.value || pausedByWeakNetwork) {
+          deviceManager.setVideoPaused(true);
+        }
+      } catch (err) {
+        if (expectedGen !== callGeneration || !isInActiveCall.value) return;
+        if (myVideoExpectedFromCall.value) {
+          pushLog("publish", "error", `Camera capture failed (keeping live mic): ${String(err)}`);
+          showToast("无法开启摄像头，已保持语音通话");
+          const call = activeCall.value;
+          if (call) {
+            cameraIntent.value = { callId: call.id, enabled: false };
+            wsClient.send({ type: "call:media_state", callId: call.id, videoEnabled: false });
+          }
+        }
+        cameraEnabled.value = false;
+        hasVideo = false;
+        if (previous) return;
+      }
+    } else {
+      deviceManager.releaseVideoOnly();
+    }
+    syncLocalPublishStream();
+    // Stop the old WHIP only after capture is ready. Permission denial keeps its voice leg.
+    if (previous) {
+      await previous.stop();
+      if (publishSession === previous) publishSession = null;
+    }
+    if (expectedGen !== callGeneration || !isInActiveCall.value) return;
+    activeCallPublishHasVideo = hasVideo;
+    const call = activeCall.value;
+    if (hasVideo && call && cameraIntent.value?.callId === call.id &&
+        cameraIntent.value.enabled && !serverCameraEnabled(call)) {
+      wsClient.send({ type: "call:media_state", callId: call.id, videoEnabled: true });
+    }
+
+    const session = new MediaSession({
+      streamKey: "publish",
+      direction: "publish",
+      allowEmptyStream: () => audioTrackManager.intentionallyDetached,
+      endpointUrl: `/api/rtc/whip/call/${role}`,
+      deviceManager,
+      preferredVideoCodec: activeCallPublishHasVideo ? "video/h264" : undefined,
+      maxVideoBitrateKbps: 900,
+      audioBitrateKbps: 32,
+      // CRITICAL iOS background fixes:
+      // 1. pagehide MUST NOT send DELETE on lock screen
+      // 2. foreground recovery is orchestrated non-destructively by BackgroundAudioManager + AudioRecoveryController
+      deleteOnPageHide: false,
+      deferRebuildWhileHidden: true,
+      autoRecoverOnForeground: false,
+      reacquireTrackInBackground: false,
+      networkObserver,
+      fetchImpl: authedRtcFetch,
+      onStateChange: (st) => {
+        streamStates.value.publish = st;
+        if (st === "connected" && activeCall.value && myRole.value) {
+          backgroundAudio.markActive({
+            callId: activeCall.value.id,
+            mode: activeCall.value.mode,
+            role: myRole.value,
+          });
+        }
+      },
+      onDiagnostics: (snap, sum) => {
+        snapshots.value.publish = snap;
+        summaries.value.publish = sum;
+        evaluateWeakNetwork();
+      },
+      onStreamReacquired: (fresh) => {
+        localStream.value = fresh;
+        attachLocalPreview();
+      },
+      onBackgroundTrackInterrupted: (kind) => {
+        backgroundAudio.recordInterruption("track_ended", `Local ${kind} track ended in background`);
+      },
+      onCircuitBreakerOpen: () => {
+        circuitBreakerNotice.value = "当前网络持续波动，自动重连已暂停，点击重试恢复";
+      },
+      onLog: (level, msg) => pushLog("publish", level, msg),
+    });
+
+    publishSession = session;
+    await session.start();
+  }
+
+  async function startOrUpgradePeerSession(
+    otherRole: MemberRole,
+    withVideo: boolean,
+    expectedGen = callGeneration,
+  ): Promise<void> {
+    if (expectedGen !== callGeneration || !isInActiveCall.value) return;
+    if (peerSession) {
+      await peerSession.stop();
+      peerSession = null;
+    }
+    if (expectedGen !== callGeneration || !isInActiveCall.value) return;
+    audioSession.detachRemoteStream();
+    peerStream.value = null;
+    activeCallPeerHasVideo = withVideo;
+
+    const session = new MediaSession({
+      streamKey: "peer",
+      direction: "subscribe",
+      endpointUrl: `/api/rtc/whep/call/${otherRole}`,
+      includeVideoTransceiver: withVideo,
+      includeAudioTransceiver: true,
+      expectVideo: () => peerVideoExpected.value && !backgroundVideoPaused.value,
+      deleteOnPageHide: false,
+      deferRebuildWhileHidden: true,
+      autoRecoverOnForeground: false,
+      networkObserver,
+      fetchImpl: authedRtcFetch,
+      getVideoElement: () => callVideos.peer,
+      onStateChange: (st) => {
+        streamStates.value.peer = st;
+        if (st === "connected" && activeCall.value && myRole.value) {
+          backgroundAudio.markActive({
+            callId: activeCall.value.id,
+            mode: activeCall.value.mode,
+            role: myRole.value,
+          });
+        }
+      },
+      onStreamReady: (stream) => {
+        if (expectedGen !== callGeneration || peerSession !== session || !isInActiveCall.value) return;
+        peerStream.value = stream;
+        // Dedicated persistent HTMLAudioElement plays peer voice; <video> stays muted for video-only!
+        void audioSession.attachRemoteStream(stream);
+        attachPeerVideoOnly();
+      },
+      onDiagnostics: (snap, sum) => {
+        snapshots.value.peer = snap;
+        summaries.value.peer = sum;
+        evaluateWeakNetwork();
+      },
+      onCircuitBreakerOpen: () => {
+        circuitBreakerNotice.value = "对方通道多次重连未恢复，点击重试重新连接";
+      },
+      onLog: (level, msg) => pushLog("peer", level, msg),
+    });
+
+    peerSession = session;
+    await session.start();
+  }
+
+  async function startPocket4Session(): Promise<void> {
+    if (pocket4Session) return;
+    const session = new MediaSession({
+      streamKey: "pocket4",
+      direction: "subscribe",
+      endpointUrl: "/api/rtc/whep/live/pocket4",
+      includeVideoTransceiver: true,
+      includeAudioTransceiver: true,
+      preferredVideoCodec: "video/h265",
+      deleteOnPageHide: false,
+      autoRecoverOnForeground: true,
+      networkObserver,
+      fetchImpl: authedRtcFetch,
+      getVideoElement: () => callVideos.pocket4 ?? homePreviewVideoEl,
+      onStateChange: (st) => {
+        streamStates.value.pocket4 = st;
+      },
+      onStreamReady: (stream) => {
+        pocket4Stream.value = stream;
+        bindPocket4AudioTrackObservers(stream);
+        syncPocket4HasAudio();
+        attachPocket4Stream();
+      },
+      onDiagnostics: (snap, sum) => {
+        snapshots.value.pocket4 = snap;
+        summaries.value.pocket4 = sum;
+        syncPocket4HasAudio();
+      },
+      onCircuitBreakerOpen: () => {
+        weakNetworkNotice.value = "外置高清镜头重连次数过多，点击可手动恢复";
+      },
+      onLog: (level, msg) => pushLog("pocket4", level, msg),
+    });
+
+    pocket4Session = session;
+    await session.start();
+  }
+
+  async function stopPocket4Session(): Promise<void> {
+    if (pocket4Session) {
+      const s = pocket4Session;
+      pocket4Session = null;
+      await s.stop();
+    }
+    cleanupPocket4TrackListeners?.();
+    cleanupPocket4TrackListeners = null;
+    pocket4Audio.detach();
+    pocket4Stream.value = null;
+    pocket4HasAudioTrack.value = false;
+    pocket4AudioMuted.value = true;
+    streamStates.value.pocket4 = "idle";
+    snapshots.value.pocket4 = null;
+    summaries.value.pocket4 = null;
+  }
+
+  async function stopCallMediaOnly(): Promise<void> {
+    cancelCameraSwitch();
+    if (publishSession) {
+      const s = publishSession;
+      publishSession = null;
+      await s.stop();
+    }
+    if (peerSession) {
+      const s = peerSession;
+      peerSession = null;
+      await s.stop();
+    }
+    // User hangup / call ended: unconditionally stop microphone, release camera, restore audioSession="auto"
+    audioSession.deactivateCallSession();
+    audioTrackManager.stop();
+    deviceManager.release();
+    if (callVideos.peer) {
+      callVideos.peer.srcObject = null;
+    }
+    localStream.value = null;
+    peerStream.value = null;
+    activeCallPublishHasVideo = false;
+    activeCallPeerHasVideo = false;
+    streamStates.value.publish = "idle";
+    streamStates.value.peer = "idle";
+    snapshots.value.publish = null;
+    snapshots.value.peer = null;
+    summaries.value.publish = null;
+    summaries.value.peer = null;
+  }
+
+  async function stopAllMedia(): Promise<void> {
+    activeCallMediaId = null;
+    activeCallMode = null;
+    iosAudioMonitor.stop();
+    await stopCallMediaOnly();
+    await stopPocket4Session();
+    await releaseWakeLock();
+  }
+
+  // --- Weak Network Adaptation (`Voice > Interactive Video > External HD Video`) ---
+  function evaluateWeakNetwork(): void {
+    if (!isInActiveCall.value || backgroundVideoPaused.value) return;
+    // Pure audio call with no local camera and no Pocket 4 active: already minimum bandwidth.
+    const hasLocalCamera = cameraEnabled.value && activeCallPublishHasVideo;
+    const wantsExternalVideo = localPocket4InCall.value && presence.value.pocket4Online;
+    if (!hasLocalCamera && !wantsExternalVideo && !externalPausedByWeakNetwork.value) return;
+
+    const now = Date.now();
+    if (now < weakNetworkSuppressUntil || now - lastWeakNetworkEvalAt < 2_000) return;
+
+    // A video decoder stall or a stale/replaced PC report cannot diagnose voice quality.
+    const voiceLegs = [audioMuted.value ? null : snapshots.value.publish, snapshots.value.peer]
+      .filter((snap): snap is DiagnosticSnapshot =>
+        snap !== null &&
+        snap.peerConnectionState === "connected" &&
+        now - snap.timestamp >= 0 &&
+        now - snap.timestamp <= 3_000,
+      );
+    if (voiceLegs.length === 0) return;
+    lastWeakNetworkEvalAt = now;
+    const rtts = voiceLegs.map((snap) => snap.audioRttMs ?? snap.rttMs)
+      .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+    const losses = voiceLegs.map((snap) => snap.audioPacketLossPct)
+      .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+
+    const decision = weakNetwork.evaluate({
+      rttMs: rtts.length ? Math.max(...rtts) : null,
+      packetLossPct: losses.length ? Math.max(...losses) : null,
+      hasActiveStall: false, // Existing watchdog faults are shared with video.
+      hasLocalCamera,
+    });
+
+    const shouldPausePocket = wantsExternalVideo && decision.shouldPauseExternalHd;
+    const pocketPauseChanged = shouldPausePocket !== externalPausedByWeakNetwork.value;
+    if (pocketPauseChanged) {
+      externalPausedByWeakNetwork.value = shouldPausePocket;
+      void reconcileMediaSessions();
+    }
+    if (decision.level === networkAdaptationLevel.value && !pocketPauseChanged) return;
+
+    networkAdaptationLevel.value = decision.level;
+
+    // Only surface a banner when degradation actually affects an active video stream.
+    if (decision.level === "normal") {
+      weakNetworkNotice.value = null;
+    } else if (decision.shouldPauseExternalHd && wantsExternalVideo) {
+      weakNetworkNotice.value = "网络波动，已暂停 Pocket 4 高清预览以优先保障通话";
+    } else {
+      weakNetworkNotice.value = hasLocalCamera ? decision.notice : null;
+    }
+
+    pushLog("system", decision.level === "normal" ? "info" : "warn", `WeakNetwork -> ${decision.level}`);
+
+    if (publishSession?.publisher && decision.targetMobileVideoBitrateKbps > 0) {
+      void publishSession.publisher.setMaxVideoBitrate(decision.targetMobileVideoBitrateKbps).catch(() => {});
+    }
+
+    if (decision.shouldPauseInteractiveVideo && cameraEnabled.value) {
+      pausedByWeakNetwork = true;
+      deviceManager.setVideoPaused(true);
+    } else if (!decision.shouldPauseInteractiveVideo && pausedByWeakNetwork) {
+      pausedByWeakNetwork = false;
+      deviceManager.setVideoPaused(!cameraEnabled.value);
+    }
+
+
+  }
+
+  // --- Video Element Bindings (Strictly Video-Only; Voice Lives in AudioSessionManager) ---
+  function registerCallVideoElements(bindings: VideoElementBindings): void {
+    callVideos = bindings;
+    attachLocalPreview();
+    attachPeerVideoOnly();
+    attachPocket4Stream();
+  }
+
+  function registerHomePreviewVideo(el: HTMLVideoElement | null): void {
+    homePreviewVideoEl = el;
+    attachPocket4Stream();
+  }
+
+  function attachLocalPreview(): void {
+    const el = callVideos.local;
+    const stream = localStream.value;
+    if (!el) return;
+    if (!stream || stream.getVideoTracks().length === 0) {
+      el.srcObject = null;
+      return;
+    }
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
+    el.muted = true;
+    el.playsInline = true;
+    void el.play().catch(() => {});
+  }
+
+  /**
+   * Bind ONLY peer video tracks to the <video> element (always muted).
+   * Remote audio is owned independently by AudioSessionManager's singleton HTMLAudioElement
+   * so unmounting CallScreen or hiding video NEVER interrupts voice and NEVER doubles audio!
+   */
+  function attachPeerVideoOnly(): void {
+    const el = callVideos.peer;
+    const stream = peerStream.value;
+    if (!el) return;
+    if (!stream || stream.getVideoTracks().length === 0) {
+      el.srcObject = null;
+      return;
+    }
+    const videoOnlyStream =
+      typeof MediaStream !== "undefined" ? new MediaStream(stream.getVideoTracks()) : stream;
+    el.srcObject = videoOnlyStream;
+    el.muted = true;
+    el.playsInline = true;
+    void el.play().catch(() => {});
+  }
+
+  function bindPocket4AudioTrackObservers(stream: MediaStream): void {
+    cleanupPocket4TrackListeners?.();
+    const cleanups: Array<() => void> = [];
+    for (const track of stream.getAudioTracks()) {
+      const onChange = () => {
+        syncPocket4HasAudio();
+      };
+      track.addEventListener("unmute", onChange);
+      track.addEventListener("mute", onChange);
+      track.addEventListener("ended", onChange);
+      cleanups.push(() => {
+        track.removeEventListener("unmute", onChange);
+        track.removeEventListener("mute", onChange);
+        track.removeEventListener("ended", onChange);
+      });
+    }
+    cleanupPocket4TrackListeners = () => {
+      for (const fn of cleanups) fn();
+    };
+  }
+
+  function syncPocket4HasAudio(): boolean {
+    const stream = pocket4Stream.value;
+    if (!stream) {
+      pocket4HasAudioTrack.value = false;
+      return false;
+    }
+    const snap = snapshots.value.pocket4;
+    // W3C WebRTC recvonly audio transceivers emit a placeholder MediaStreamTrack with muted=true
+    // even when upstream (e.g. MediaMTX RTMP AAC) drops audio. Only mark audio available once
+    // an audio track actually unmutes (receives RTP) or getStats() reports real audio codec/bytes.
+    const hasLiveUnmutedTrack = stream
+      .getAudioTracks()
+      .some((t) => t.readyState === "live" && t.muted === false);
+    const hasAudioStats =
+      snap !== null &&
+      (Boolean(snap.negotiatedAudioCodec) || (snap.audioBitrateKbps ?? 0) > 0);
+    const hasAudio = hasLiveUnmutedTrack || hasAudioStats;
+    pocket4HasAudioTrack.value = hasAudio;
+    if (!hasAudio) {
+      pocket4AudioMuted.value = true;
+    }
+    return hasAudio;
+  }
+
+  function attachPocket4Stream(): void {
+    const el = callVideos.pocket4 ?? homePreviewVideoEl;
+    const stream = pocket4Stream.value;
+    if (!el || !stream) return;
+    const hasAudio = syncPocket4HasAudio();
+    const mustMute = isInActiveCall.value || !hasAudio ? true : pocket4AudioMuted.value;
+    if (!mustMute) {
+      el.volume = 1;
+    }
+    void pocket4Audio.attachOutput(el, stream, {
+      muted: mustMute,
+      mode: "element",
+    });
+  }
+
+  // --- Wake Lock ---
+  async function acquireWakeLock(): Promise<void> {
+    if (typeof navigator === "undefined" || !("wakeLock" in navigator)) return;
+    if (wakeLockSentinel && !wakeLockSentinel.released) return;
+    try {
+      wakeLockSentinel = await navigator.wakeLock.request("screen");
+      wakeLockSentinel.addEventListener("release", () => {
+        wakeLockSentinel = null;
+      });
+    } catch {
+      // Ignore WakeLock rejection
+    }
+  }
+
+  async function releaseWakeLock(): Promise<void> {
+    if (wakeLockSentinel) {
+      try {
+        await wakeLockSentinel.release();
+      } catch {
+        // Ignore
+      }
+      wakeLockSentinel = null;
+    }
+  }
+
+  // --- Devices, History & Web Push ---
+  async function refreshCallHistory(): Promise<void> {
+    if (!isPaired.value) return;
+    try {
+      callHistory.value = await api.getCallHistory();
+    } catch {
+      // Ignore
+    }
+  }
+
+  async function refreshDevices(): Promise<void> {
+    if (!isPaired.value) return;
+    const res = await api.listDevices();
+    currentDeviceId.value = res.currentDeviceId;
+    devices.value = res.devices;
+  }
+
+  async function revokeDevice(id: string): Promise<void> {
+    await api.revokeDevice(id);
+    if (id === currentDeviceId.value) {
+      await handleAuthLost();
+      return;
+    }
+    await refreshDevices();
+    showToast("已撤销该设备授权");
+  }
+
+  async function refreshPushStatus(): Promise<void> {
+    pushSupport.value = detectPushSupport();
+    if (!isPaired.value) return;
+    try {
+      const info = await api.getVapidKey();
+      pushServerEnabled.value = info.enabled && Boolean(info.publicKey);
+      if (pushSupport.value.supported && "serviceWorker" in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration();
+        const existing = await reg?.pushManager.getSubscription();
+        pushSubscribed.value = Boolean(existing);
+      }
+    } catch {
+      pushServerEnabled.value = false;
+    }
+  }
+
+  async function enableWebPush(): Promise<void> {
+    pushBusy.value = true;
+    try {
+      const info = await api.getVapidKey();
+      if (!info.enabled || !info.publicKey) {
+        throw new Error("服务端尚未配置 VAPID 推送密钥");
+      }
+      const sub = await subscribeBrowserPush(info.publicKey);
+      await api.subscribePush(sub);
+      pushSubscribed.value = true;
+      pushSupport.value = detectPushSupport();
+      showToast("已开启来电与开播提醒");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 4500);
+    } finally {
+      pushBusy.value = false;
+    }
+  }
+
+  // --- Diagnostics Export ---
+  async function refreshIosAudioDiagnostics(): Promise<void> {
+    await iosAudioMonitor.sampleOnce();
+  }
+
+  function getCompactHealthSummary(): string {
+    return formatCompactHealthSummary(snapshots.value, summaries.value);
+  }
+
+  function getSanitizedDiagnosticsJson(): string {
+    const audioTrack = audioTrackManager.currentTrack;
+    const videoTrack = localStream.value?.getVideoTracks()[0] ?? null;
+    const base = buildSanitizedDiagnosticsJson({
+      rolePreset: myRole.value ?? "unpaired",
+      userAgent: typeof navigator !== "undefined" ? navigator.userAgent : "unknown",
+      online: typeof navigator !== "undefined" ? navigator.onLine : true,
+      visibility: typeof document !== "undefined" ? document.visibilityState : "visible",
+      capabilities: capabilities.value,
+      audioTrackSettings: audioTrack?.getSettings ? audioTrack.getSettings() : null,
+      videoTrackSettings: videoTrack?.getSettings ? videoTrack.getSettings() : null,
+      snapshots: snapshots.value,
+      summaries: summaries.value,
+      recentLogs: recentLogs.value,
+    });
+    try {
+      const parsed = JSON.parse(base) as Record<string, unknown>;
+      parsed.iosAudio = iosAudioDiagnostics.value;
+      return JSON.stringify(parsed, null, 2);
+    } catch {
+      return base;
+    }
+  }
+
+  return {
+    // State
+    device,
+    authError,
+    pairingBusy,
+    devices,
+    currentDeviceId,
+    theme,
+    settingsOpen,
+    diagnosticsOpen,
+    toastMessage,
+    sessionReplacedReason,
+    wsConnected,
+    presence,
+    callHistory,
+    callDurationSec,
+    audioMuted,
+    audioMuteStrategy,
+    cameraEnabled,
+    cameraFacing,
+    switchingCamera,
+    pocket4AudioMuted,
+    pocket4HasAudioTrack,
+    pocket4UserWatchEnabled,
+    localPocket4InCall,
+    pocket4Fullscreen,
+    backgroundVideoPaused,
+    backgroundLifecycleState,
+    localStream,
+    peerStream,
+    pocket4Stream,
+    streamStates,
+    snapshots,
+    summaries,
+    capabilities,
+    recentLogs,
+    audioSessionState,
+    iosAudioDiagnostics,
+    autoplayBlocked,
+    networkAdaptationLevel,
+    weakNetworkNotice,
+    circuitBreakerNotice,
+    pushSupport,
+    pushServerEnabled,
+    pushSubscribed,
+    pushBusy,
+
+    // Computed
+    isPaired,
+    myRole,
+    peerRole,
+    peerOnline,
+    activeCall,
+    isIncomingRinging,
+    isOutgoingRinging,
+    isInActiveCall,
+    isReconnectingAny,
+    peerVideoExpected,
+    shouldWatchPocket4,
+
+    // Actions
+    init,
+    pairDevice,
+    logout,
+    toggleTheme,
+    showToast,
+    initiateCall,
+    acceptCall,
+    rejectCall,
+    cancelCall,
+    hangupCall,
+    switchCallMode,
+    toggleMute,
+    setAudioMuteStrategy,
+    toggleCamera,
+    flipCamera,
+    togglePocket4Audio,
+    createPeerPhoneCameraReader,
+    toggleCallPocket4,
+    toggleDadPocket4Preview,
+    retryPocket4Watch,
+    unlockAudioPlayback,
+    manualRebuildAll,
+    registerCallVideoElements,
+    registerHomePreviewVideo,
+    refreshDevices,
+    revokeDevice,
+    refreshPushStatus,
+    enableWebPush,
+    refreshIosAudioDiagnostics,
+    getCompactHealthSummary,
+    getSanitizedDiagnosticsJson,
+  };
+});

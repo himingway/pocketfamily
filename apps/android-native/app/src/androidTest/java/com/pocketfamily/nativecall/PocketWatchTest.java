@@ -1,0 +1,259 @@
+package com.pocketfamily.nativecall;
+
+import static com.pocketfamily.nativecall.RealStackFixture.*;
+import static org.junit.Assert.*;
+import static org.junit.Assume.assumeTrue;
+
+import android.Manifest;
+import android.app.NotificationManager;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Rect;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
+import android.util.Log;
+import android.view.PixelCopy;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.TextView;
+import androidx.lifecycle.Lifecycle;
+import androidx.test.core.app.ActivityScenario;
+import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.test.platform.app.InstrumentationRegistry;
+import com.pocketfamily.nativeapp.MainActivity;
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import org.json.JSONObject;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+
+/** No voice call or capture grants. Observe the real foreground view and isolated MediaMTX. */
+@RunWith(AndroidJUnit4.class)
+public final class PocketWatchTest {
+    private OkHttpClient control;
+    private String key;
+    private Context context;
+
+    @Test public void pairedHomeCanWatchLatePocketAndReopenWithoutCapturePermissions() throws Exception {
+        var args = InstrumentationRegistry.getArguments();
+        assumeTrue("Requires the isolated watch-only runner", "true".equals(args.getString("pfStackWatchOnly")));
+        context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        assertEquals("com.pocketfamily.nativeapp.fixture", context.getPackageName());
+        assertEquals("https://127.0.0.1:18443", args.getString("pfStackOrigin"));
+        var tls = fixtureTls(args.getString("pfStackCa"));
+        control = tls.builder().followRedirects(false).followSslRedirects(false)
+                .callTimeout(4, TimeUnit.SECONDS).build();
+        key = args.getString("pfStackFaultKey");
+        assertNotNull(key);
+        var vault = new PairingVault(context);
+        assertNull(vault.load());
+        var home = get(new PairingHttpGateway(tls.builder()).pair(URI.create(args.getString("pfStackOrigin")),
+                args.getString("pfStackAppHome"), "CI home watch only"), 12);
+        assertEquals(RtcWire.Role.HOME, home.role);
+        vault.store(home);
+        try {
+            noCapture();
+            assertTrue(state(false, 0));
+            shell("input keyevent KEYCODE_WAKEUP");
+            shell("wm dismiss-keyguard");
+            long launched = SystemClock.elapsedRealtime();
+            try (var app = ActivityScenario.launch(MainActivity.class)) {
+                await("Saved pairing enables a single watch tap", 18, () -> button(app, "观看 Pocket 4", false));
+                long tapped = SystemClock.elapsedRealtime();
+                assertTrue(button(app, "观看 Pocket 4", true));
+                await("No publisher must be handled as a waiting state", 18,
+                        () -> status(app, "正在等待 Pocket 4 推流"));
+                // Deliberately longer than the old two retries (1.5 s + 3 s).
+                Thread.sleep(8500);
+                assertTrue("Must not give up or require another tap", button(app, "关闭 Pocket 4", false));
+                assertTrue(state(false, 0));
+                noCapture();
+                long published = SystemClock.elapsedRealtime();
+                change("start");
+                playing(app);
+                long firstMotion = SystemClock.elapsedRealtime();
+                Log.i("PocketWatch", "paired launch to tap ms=" + (tapped - launched)
+                        + " late publisher withheld ms=" + (published - tapped)
+                        + " publish request to moving pixels ms=" + (firstMotion - published));
+
+                // Check a separate mid-stream loss after sustained motion, without re-tapping.
+                Thread.sleep(9000);
+                movingSurface(app);
+                change("stop");
+                await("Synthetic source and viewer must go away", 12, () -> state(false, 0));
+                await("Stalled playback must retry the missing live path", 24,
+                        () -> status(app, "正在等待 Pocket 4 推流"));
+                change("start");
+                playing(app);
+
+                shell("input keyevent KEYCODE_HOME");
+                await("Home must stop the foreground Activity", 12,
+                        () -> app.getState() == Lifecycle.State.CREATED);
+                await("Home must release the WHEP reader without stopping the source", 6,
+                        () -> state(true, 0));
+                noCapture();
+                // NEW_TASK | SINGLE_TOP returns to the same stopped task.
+                shell("am start -W -f 0x30000000 -n com.pocketfamily.nativeapp.fixture/com.pocketfamily.nativeapp.MainActivity");
+                await("The paired screen must reopen in watch-off state", 18,
+                        () -> app.getState() == Lifecycle.State.RESUMED && button(app, "观看 Pocket 4", false));
+                assertTrue(state(true, 0));
+                long reopened = SystemClock.elapsedRealtime();
+                assertTrue(button(app, "观看 Pocket 4", true));
+                playing(app);
+                Log.i("PocketWatch", "return tap to moving pixels ms=" + (SystemClock.elapsedRealtime() - reopened));
+                assertTrue(button(app, "关闭 Pocket 4", true));
+                await("Explicit close must release the viewer", 6, () -> state(true, 0));
+
+                // A cancelled wait must not open a viewer later even if the publisher returns.
+                change("stop");
+                await("Publisher stopped before cancel case", 12, () -> state(false, 0));
+                assertTrue(button(app, "观看 Pocket 4", true));
+                await("Fresh request waits for Pocket", 18, () -> status(app, "正在等待 Pocket 4 推流"));
+                assertTrue(button(app, "关闭 Pocket 4", true));
+                change("start");
+                await("Synthetic source restarted after cancel", 12, () -> state(true, 0));
+                Thread.sleep(5500);
+                assertTrue("No delayed callback may reopen a cancelled request", state(true, 0));
+                assertTrue(button(app, "观看 Pocket 4", false));
+                noCapture();
+            }
+        } finally { vault.clear(); }
+    }
+
+    private void playing(ActivityScenario<MainActivity> app) throws Exception {
+        await("One foreground viewer and a decoded frame are required", 32,
+                () -> status(app, "正在播放 Pocket 4") && state(true, 1));
+        movingSurface(app);
+        assertTrue(button(app, "关闭 Pocket 4", false));
+        noCapture();
+    }
+
+    private void noCapture() {
+        for (String permission : new String[] {Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA})
+            assertEquals(permission, PackageManager.PERMISSION_DENIED, context.checkSelfPermission(permission));
+        for (var notification : context.getSystemService(NotificationManager.class).getActiveNotifications())
+            assertNotEquals("ongoing_voice", notification.getNotification().getChannelId());
+    }
+
+    private Request.Builder request(String action) {
+        return new Request.Builder().url("https://127.0.0.1:18444/pocket" + action).header("x-pf-emulator-key", key);
+    }
+
+    private void change(String action) throws Exception {
+        try (var reply = control.newCall(request("/" + action).post(RequestBody.create(new byte[0])).build()).execute()) {
+            assertEquals(204, reply.code());
+        }
+    }
+
+    private boolean state(boolean live, int viewers) throws Exception {
+        try (var reply = control.newCall(request("").build()).execute()) {
+            assertEquals(200, reply.code());
+            assertNotNull(reply.body());
+            var result = new JSONObject(reply.body().string());
+            assertEquals("No call or camera sessions while watching", 0, result.getInt("otherMedia"));
+            return result.getBoolean("live") == live && result.getInt("viewers") == viewers;
+        }
+    }
+
+    private static void movingSurface(ActivityScenario<MainActivity> app) throws Exception {
+        long until = SystemClock.elapsedRealtime() + 12000;
+        int[] previous = null;
+        int transitions = 0;
+        do {
+            var image = Bitmap.createBitmap(96, 72, Bitmap.Config.ARGB_8888);
+            var copied = new CompletableFuture<Integer>();
+            app.onActivity(activity -> {
+                var surface = surface(activity.getWindow().getDecorView());
+                if (surface == null || !surface.getGlobalVisibleRect(new Rect()) || !surface.getHolder().getSurface().isValid()) {
+                    copied.complete(PixelCopy.ERROR_SOURCE_NO_DATA);
+                    return;
+                }
+                PixelCopy.request(surface, image, copied::complete, new Handler(Looper.getMainLooper()));
+            });
+            if (copied.get(4, TimeUnit.SECONDS) == PixelCopy.SUCCESS) {
+                int[] pixels = new int[96 * 72];
+                image.getPixels(pixels, 0, 96, 0, 0, 96, 72);
+                int changed = 0, bright = 0;
+                for (int i = 0; i < pixels.length; i++) {
+                    int green = (pixels[i] >> 8) & 255;
+                    if (green > 100) bright++;
+                    if (previous != null && Math.abs(green - ((previous[i] >> 8) & 255)) > 24) changed++;
+                }
+                if (bright > 100) {
+                    if (changed > 20) transitions++;
+                    previous = pixels;
+                }
+            }
+            image.recycle();
+            if (transitions >= 2) return;
+            Thread.sleep(320);
+        } while (SystemClock.elapsedRealtime() < until);
+        fail("Need multiple visible, changing Pocket frames on the SurfaceView, not just a ready label");
+    }
+
+    private static SurfaceView surface(View view) {
+        if (view instanceof SurfaceView result && view.isShown()) return result;
+        if (view instanceof ViewGroup group) {
+            for (int i = 0; i < group.getChildCount(); i++) {
+                var found = surface(group.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static boolean status(ActivityScenario<MainActivity> app, String prefix) {
+        var found = new AtomicBoolean();
+        app.onActivity(activity -> {
+            TextView label = (TextView) activity.getWindow().getDecorView().findViewWithTag("native_pocket_status");
+            found.set(label.isShown() && label.getText().toString().startsWith(prefix));
+        });
+        return found.get();
+    }
+
+    private static boolean button(ActivityScenario<MainActivity> app, String caption, boolean click) {
+        var found = new AtomicBoolean();
+        app.onActivity(activity -> {
+            var root = activity.getWindow().getDecorView();
+            var matches = new ArrayList<View>();
+            root.findViewsWithText(matches, caption, View.FIND_VIEWS_WITH_TEXT);
+            for (View view : matches) {
+                if (view instanceof Button button && caption.contentEquals(button.getText()) &&
+                        root.hasWindowFocus() && button.isEnabled() && button.getGlobalVisibleRect(new Rect())) {
+                    found.set(!click || button.performClick());
+                    break;
+                }
+            }
+        });
+        return found.get();
+    }
+
+    private static void shell(String literal) throws Exception {
+        var automation = InstrumentationRegistry.getInstrumentation().getUiAutomation();
+        try (var stream = new ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(literal))) {
+            stream.transferTo(java.io.OutputStream.nullOutputStream());
+        }
+    }
+
+    private interface Condition { boolean check() throws Exception; }
+
+    private static void await(String message, int seconds, Condition condition) throws Exception {
+        long until = SystemClock.elapsedRealtime() + seconds * 1000L;
+        do {
+            if (condition.check()) return;
+            Thread.sleep(150);
+        } while (SystemClock.elapsedRealtime() < until);
+        fail(message);
+    }
+}

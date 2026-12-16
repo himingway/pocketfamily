@@ -1,0 +1,19 @@
+{
+  "name": "PocketFamily",
+  "short_name": "PocketFamily",
+  "description": "私有家庭实时音视频与 Pocket 4 高清互动应用",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#121110",
+  "theme_color": "#D96B43",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

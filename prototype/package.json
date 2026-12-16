@@ -1,0 +1,20 @@
+{
+  "name": "@pocketfamily/m0-prototype",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@pocketfamily/rtc-core": "workspace:*",
+    "@pocketfamily/shared": "workspace:*"
+  },
+  "scripts": {
+    "dev": "vite --host",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host",
+    "test": "echo 'prototype: core tests run in @pocketfamily/rtc-core'"
+  },
+  "devDependencies": {
+    "vite": "^8.4.3"
+  }
+}

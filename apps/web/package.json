@@ -1,0 +1,27 @@
+{
+  "name": "@pocketfamily/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@pocketfamily/rtc-core": "workspace:*",
+    "@pocketfamily/shared": "workspace:*",
+    "pinia": "^4.1.0",
+    "vue": "^3.5.47"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^25.9.13",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "tailwindcss": "^4.3.5",
+    "vite": "^8.4.3",
+    "vue-tsc": "^3.4.1"
+  },
+  "scripts": {
+    "dev": "vite --host",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run",
+    "build": "vue-tsc --noEmit && vite build",
+    "preview": "vite preview --host"
+  }
+}

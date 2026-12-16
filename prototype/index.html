@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="theme-color" content="#0f172a" />
+    <title>PocketFamily — M1 RTC Core Test Bench</title>
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="top-bar">
+        <div>
+          <h1>PocketFamily M1 RTC Core Bench</h1>
+          <p class="subtitle">packages/rtc-core · 自动切网恢复 · 串行切换镜头 · 客观质量评级</p>
+        </div>
+        <div class="pill-row">
+          <span id="env-secure" class="pill">HTTPS: --</span>
+          <span id="env-net" class="pill">NET: --</span>
+          <span id="env-vis" class="pill">VIS: visible</span>
+        </div>
+      </header>
+
+      <!-- Autoplay / Audio Suspended Banner -->
+      <div id="audio-banner" class="alert-banner hidden">
+        <span id="audio-banner-text">浏览器阻止了远端声音自动播放，请轻点恢复声音。</span>
+        <button id="btn-banner-unlock" type="button" class="btn btn-primary btn-sm">恢复声音</button>
+      </div>
+
+      <!-- Connection & Role Config -->
+      <section class="card">
+        <div class="card-head">
+          <h2>1. 角色与连接配置（仅内存保存，不落盘）</h2>
+          <div class="btn-group">
+            <button id="preset-dad" type="button" class="btn btn-secondary">父亲端预设 (iPhone)</button>
+            <button id="preset-home" type="button" class="btn btn-secondary">家庭端预设 (Android)</button>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <label>
+            <span>MediaMTX HTTPS 入口 (Base URL)</span>
+            <input id="cfg-base-url" type="url" autocomplete="off" spellcheck="false" />
+          </label>
+          <label>
+            <span>推流路径 (WHIP Path)</span>
+            <input id="cfg-publish-path" type="text" value="test/dad" autocomplete="off" />
+          </label>
+          <label>
+            <span>对端通话路径 (Peer WHEP Path)</span>
+            <input id="cfg-peer-path" type="text" value="test/home" autocomplete="off" />
+          </label>
+          <label>
+            <span>外部摄像路径 (Pocket 4 WHEP Path)</span>
+            <input id="cfg-pocket4-path" type="text" value="live/pocket4" autocomplete="off" />
+          </label>
+          <label>
+            <span>测试账号 (Username)</span>
+            <input id="cfg-user" type="text" value="m0_dad" autocomplete="off" />
+          </label>
+          <label>
+            <span>测试密码 (Password · 仅内存)</span>
+            <input id="cfg-pass" type="password" placeholder="运行时输入测试密码" autocomplete="off" />
+          </label>
+        </div>
+
+        <div class="action-bar">
+          <button id="btn-start-preset" type="button" class="btn btn-primary">一键启动外部高清互动</button>
+          <button id="btn-stop-all" type="button" class="btn btn-danger">全部停止（验证资源释放）</button>
+          <button id="btn-wakelock" type="button" class="btn btn-secondary">开启 Wake Lock</button>
+          <button id="btn-copy-summary" type="button" class="btn btn-secondary">复制 5 行客观汇总</button>
+          <button id="btn-export" type="button" class="btn btn-secondary">复制脱敏诊断 JSON</button>
+        </div>
+      </section>
+
+      <!-- Objective Session Health Summary Card -->
+      <section class="card">
+        <div class="card-head">
+          <h2>2. 客观质量汇总（自动标红黄绿，截一屏即可验收）</h2>
+          <span id="overall-grade" class="badge badge-idle">UNKNOWN</span>
+        </div>
+        <pre id="health-summary-box" class="mono-box">尚未启动媒体会话</pre>
+      </section>
+
+      <!-- Capability & Audio Device Summary -->
+      <section class="card">
+        <div class="card-head">
+          <h2>3. 浏览器编解码与音频硬件状态</h2>
+          <button id="btn-refresh-caps" type="button" class="btn btn-secondary btn-sm">重新检测</button>
+        </div>
+        <div id="caps-summary" class="kv-grid">检测中...</div>
+        <div id="audio-settings" class="mono-box">当前未采集麦克风（开始推流后显示真实采样率 / 蓝牙设备 / AEC 参数）</div>
+      </section>
+
+      <!-- Three Independent Media Streams -->
+      <section class="streams-grid">
+        <!-- Stream 1: WHIP Publish -->
+        <article class="card stream-card">
+          <div class="card-head">
+            <div>
+              <h3>WHIP 本地推流</h3>
+              <span id="status-publish" class="badge badge-idle">idle</span>
+            </div>
+            <span id="fault-publish" class="badge badge-ok">NONE</span>
+          </div>
+
+          <div class="video-box">
+            <video id="video-local" autoplay muted playsinline></video>
+            <div class="video-overlay" id="overlay-publish">本地预览</div>
+          </div>
+
+          <div class="inline-controls">
+            <label class="inline-select">
+              <span>模式</span>
+              <select id="pub-preset">
+                <option value="audio-only">仅语音 (Opus)</option>
+                <option value="480p" selected>480P H.264 + Opus</option>
+                <option value="720p">720P H.264 + Opus</option>
+              </select>
+            </label>
+            <label class="inline-select">
+              <span>视频码率</span>
+              <select id="pub-bitrate">
+                <option value="400">400 kbps (弱网)</option>
+                <option value="900" selected>900 kbps (标准)</option>
+                <option value="1800">1800 kbps (高画质)</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="checkbox-row">
+            <label><input id="pub-aec" type="checkbox" checked /> AEC</label>
+            <label><input id="pub-ns" type="checkbox" checked /> NS</label>
+            <label><input id="pub-agc" type="checkbox" checked /> AGC</label>
+            <label><input id="pub-h264" type="checkbox" checked /> 优先 H.264</label>
+          </div>
+
+          <div class="btn-group">
+            <button id="btn-pub-start" type="button" class="btn btn-primary btn-sm">开始推流</button>
+            <button id="btn-pub-mute" type="button" class="btn btn-secondary btn-sm" disabled>静音麦</button>
+            <button id="btn-pub-cam" type="button" class="btn btn-secondary btn-sm" disabled>关视频</button>
+            <button id="btn-pub-flip" type="button" class="btn btn-secondary btn-sm" disabled>切换镜头</button>
+            <button id="btn-pub-rebuild" type="button" class="btn btn-secondary btn-sm" disabled>重建</button>
+            <button id="btn-pub-stop" type="button" class="btn btn-danger btn-sm" disabled>停止</button>
+          </div>
+          <div id="brief-publish" class="stream-brief">未连接</div>
+        </article>
+
+        <!-- Stream 2: Peer Call WHEP -->
+        <article class="card stream-card">
+          <div class="card-head">
+            <div>
+              <h3>WHEP 对方通话</h3>
+              <span id="status-peer" class="badge badge-idle">idle</span>
+            </div>
+            <span id="fault-peer" class="badge badge-ok">NONE</span>
+          </div>
+
+          <div class="video-box">
+            <video id="video-peer" autoplay playsinline></video>
+            <div class="video-overlay" id="overlay-peer">远端通话</div>
+          </div>
+
+          <div class="inline-controls">
+            <label class="inline-select">
+              <span>AEC A/B 输出模式</span>
+              <select id="peer-audio-mode">
+                <option value="element" selected>标准 &lt;video&gt; 播放</option>
+                <option value="webaudio">Web Audio 路由 (对比 AEC)</option>
+              </select>
+            </label>
+            <label class="checkbox-inline">
+              <input id="peer-watchdog-recover" type="checkbox" checked /> 卡顿/切网自动恢复
+            </label>
+          </div>
+
+          <div class="btn-group">
+            <button id="btn-peer-start" type="button" class="btn btn-primary btn-sm">开始收看/听</button>
+            <button id="btn-peer-unlock" type="button" class="btn btn-secondary btn-sm" disabled>解锁声音</button>
+            <button id="btn-peer-rebuild" type="button" class="btn btn-secondary btn-sm" disabled>重建</button>
+            <button id="btn-peer-stop" type="button" class="btn btn-danger btn-sm" disabled>停止</button>
+          </div>
+          <div id="brief-peer" class="stream-brief">未连接</div>
+        </article>
+
+        <!-- Stream 3: Pocket 4 Live WHEP -->
+        <article class="card stream-card">
+          <div class="card-head">
+            <div>
+              <h3>WHEP Pocket 4 (H.265 · 静音)</h3>
+              <span id="status-pocket4" class="badge badge-idle">idle</span>
+            </div>
+            <span id="fault-pocket4" class="badge badge-ok">NONE</span>
+          </div>
+
+          <div class="video-box">
+            <video id="video-pocket4" autoplay muted playsinline></video>
+            <div class="video-overlay" id="overlay-pocket4">Pocket 4 (恒静音 · 忽略 AAC)</div>
+          </div>
+
+          <div class="checkbox-row">
+            <label><input id="p4-prefer-h265" type="checkbox" checked /> 优先 H.265</label>
+            <label><input id="p4-video-only" type="checkbox" checked /> 仅视频 Transceiver</label>
+            <label><input id="p4-watchdog-recover" type="checkbox" checked /> 独立自动恢复</label>
+          </div>
+
+          <div class="btn-group">
+            <button id="btn-p4-start" type="button" class="btn btn-primary btn-sm">观看直播</button>
+            <button id="btn-p4-rebuild" type="button" class="btn btn-secondary btn-sm" disabled>重建</button>
+            <button id="btn-p4-stop" type="button" class="btn btn-danger btn-sm" disabled>停止</button>
+          </div>
+          <div id="brief-pocket4" class="stream-brief">未连接</div>
+        </article>
+      </section>
+
+      <!-- Latency Measurement Helper -->
+      <section class="card">
+        <div class="card-head">
+          <h2>4. 端到端延迟测量辅助器</h2>
+          <button id="btn-clock-toggle" type="button" class="btn btn-secondary btn-sm">启动毫秒计时器</button>
+        </div>
+        <div class="latency-row">
+          <div id="latency-clock" class="latency-clock">--:--:--.---</div>
+          <div id="latency-pulse" class="latency-pulse">PULSE</div>
+        </div>
+      </section>
+
+      <!-- Expandable Diagnostics Panel -->
+      <section class="card">
+        <details open>
+          <summary class="diag-summary">5. RTC 实时诊断面板（全部 9.1 指标 · 不支持项显示 N/A）</summary>
+          <div class="tab-bar">
+            <button type="button" class="tab-btn active" data-tab="publish">WHIP 推流</button>
+            <button type="button" class="tab-btn" data-tab="peer">WHEP 对端</button>
+            <button type="button" class="tab-btn" data-tab="pocket4">WHEP Pocket 4</button>
+          </div>
+          <div id="diag-table" class="diag-grid"></div>
+          <div class="log-head">
+            <strong>实时脱敏事件日志</strong>
+            <button id="btn-clear-logs" type="button" class="btn btn-secondary btn-sm">清空日志</button>
+          </div>
+          <pre id="event-log" class="log-box"></pre>
+        </details>
+      </section>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,43 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+repositories { google(); mavenCentral() }
+def fixtureRes = providers.gradleProperty('pfFixtureRes').orNull
+android {
+    if (fixtureRes != null) {
+        buildTypes {
+            fixture {
+                initWith debug
+                applicationIdSuffix '.fixture'
+                matchingFallbacks = ['debug']
+            }
+        }
+        testBuildType = 'fixture'
+        sourceSets.fixture.res.srcDir(fixtureRes)
+    }
+    sourceSets.androidTest.java.srcDir('../ci/androidTest/java')
+    namespace = 'com.pocketfamily.nativeapp'
+    compileSdk = 36
+    defaultConfig {
+        applicationId = 'com.pocketfamily.nativeapp'
+        minSdk = 28
+        targetSdk = 36
+        testInstrumentationRunner = 'androidx.test.runner.AndroidJUnitRunner'
+        versionCode = 1
+        versionName = '0.2.0-dev'
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+kotlin { compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17 } }
+dependencies {
+    implementation project(':rtcandroid')
+    implementation 'io.github.webrtc-sdk:android:150.7871.10'
+    androidTestImplementation 'androidx.test:runner:1.7.0'
+    androidTestImplementation 'androidx.test.ext:junit:1.3.0'
+    androidTestImplementation 'androidx.test:core:1.7.0'
+    androidTestImplementation 'com.squareup.okhttp3:okhttp:4.12.0'
+}

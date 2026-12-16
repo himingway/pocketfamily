@@ -1,0 +1,146 @@
+name: Verify public test snapshot
+
+# The snapshot does not start a runner on upload, accepts no inputs, and never
+# runs a forked PR automatically. Dispatch from main after reviewing the source.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-pocketfamily-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  web:
+    name: Web typecheck, unit, build and Chromium
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+      - name: Install locked dependencies
+        run: bash .github/scripts/public-ci.sh web-install pnpm install --frozen-lockfile
+      - name: Typecheck monorepo
+        run: bash .github/scripts/public-ci.sh web-typecheck pnpm typecheck
+      - name: Run unit tests
+        run: bash .github/scripts/public-ci.sh web-unit pnpm test
+      - name: Build web and server
+        run: bash .github/scripts/public-ci.sh web-build pnpm build
+      - name: Check server command-line entry point
+        run: bash .github/scripts/public-ci.sh web-cli node apps/server/dist/cli.js --help
+      - name: Install Chromium
+        run: bash .github/scripts/public-ci.sh web-chromium-install pnpm exec playwright install --with-deps chromium
+      - name: Run Chromium tests with synthetic media and local fixture services
+        run: bash .github/scripts/public-ci.sh web-e2e pnpm test:e2e --trace=off --reporter=line
+
+  android:
+    name: Android emulator (${{ matrix.fixture }})
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        fixture: [baseline, handoff, hevc, camera, camera-direct, voice-startup, watch-only]
+    env:
+      PF_TEST_PROFILE: ${{ matrix.fixture }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Reserve disk for the emulator on the disposable runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc
+          df -h "$HOME"
+      - name: Install pinned Android SDK tools
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/pocketfamily-android-sdk"
+          archive="$RUNNER_TEMP/android-commandline.zip"
+          curl --fail --location --retry 3 \
+            https://dl.google.com/android/repository/commandlinetools-linux-14742923_latest.zip \
+            --output "$archive"
+          echo "48833c34b761c10cb20bcd16582129395d121b27  $archive" | sha1sum -c -
+          mkdir -p "$sdk/cmdline-tools"
+          unzip -q "$archive" -d "$sdk/cmdline-tools"
+          mv "$sdk/cmdline-tools/cmdline-tools" "$sdk/cmdline-tools/latest"
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          # sdkmanager exits once it consumes all acknowledgements; yes then gets SIGPIPE.
+          (set +o pipefail; yes | "$manager" --sdk_root="$sdk" --licenses)
+          "$manager" --sdk_root="$sdk" "platform-tools" "platforms;android-36" "build-tools;35.0.0"
+          {
+            echo "ANDROID_HOME=$sdk"
+            echo "ANDROID_SDK_ROOT=$sdk"
+          } >> "$GITHUB_ENV"
+          {
+            echo "$sdk/cmdline-tools/latest/bin"
+            echo "$sdk/platform-tools"
+          } >> "$GITHUB_PATH"
+      - name: Run Android JVM tests and compile normal debug and test APKs
+        run: >-
+          bash .github/scripts/public-ci.sh native-build
+          apps/android-native/gradlew -p apps/android-native --no-daemon
+          :nativecall:test :rtcandroid:assembleDebug :rtcandroid:assembleDebugAndroidTest
+          :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Check that normal debug APK is not the isolated fixture variant
+        run: bash .github/scripts/public-ci.sh native-debug-identity
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+      - name: Install isolated server dependencies
+        run: bash .github/scripts/public-ci.sh native-server-install pnpm --filter '@pocketfamily/server...' install --frozen-lockfile
+      - name: Build the isolated PocketFamily server
+        run: bash .github/scripts/public-ci.sh native-server-build pnpm --filter '@pocketfamily/server...' build
+      - name: Prepare Chromium for the independent camera receiver
+        if: matrix.fixture == 'camera-direct'
+        run: |
+          bash .github/scripts/public-ci.sh native-chromium-install pnpm install --frozen-lockfile
+          command -v google-chrome || command -v google-chrome-stable
+      - name: Install FFmpeg for generated media fixtures
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install --no-install-recommends -y ffmpeg
+          encoders="$(ffmpeg -hide_banner -encoders 2>/dev/null)"
+          for codec in libx264 libx265 libopus; do
+            grep -E " $codec + " <<<"$encoders"
+          done
+      - name: Enable emulator acceleration
+        run: |
+          test -e /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          test -w /dev/kvm
+      - name: Test on Android API 35 against the disposable local media stack
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disk-size: 3G
+          pre-emulator-launch-script: |
+            df -h "$HOME" "$ANDROID_HOME"
+            test "$(df -Pk "$HOME" | awk 'NR == 2 {print $4}')" -ge 8388608
+          emulator-boot-timeout: 600
+          disable-animations: true
+          emulator-options: -no-window -no-snapshot -no-boot-anim -gpu swiftshader_indirect -camera-front emulated -camera-back none
+          script: bash .github/scripts/public-ci.sh native-stack bash apps/android-native/ci/run-real-stack.sh

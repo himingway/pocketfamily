@@ -1,0 +1,68 @@
+@import "tailwindcss";
+
+:root {
+  --pf-bg: #faf7f2;
+  --pf-surface: #ffffff;
+  --pf-surface-muted: #f2ece3;
+  --pf-border: #e7dfd4;
+  --pf-text: #1f1d1b;
+  --pf-muted: #78716c;
+  --pf-accent: #d96b43;
+  --pf-accent-hover: #c45832;
+  --pf-ok: #10b981;
+  --pf-warn: #d97706;
+  --pf-danger: #dc2626;
+}
+
+:root.dark {
+  --pf-bg: #121110;
+  --pf-surface: #1c1a18;
+  --pf-surface-muted: #262320;
+  --pf-border: #2f2b27;
+  --pf-text: #f5f2ec;
+  --pf-muted: #a39b93;
+  --pf-accent: #e57a52;
+  --pf-accent-hover: #d5673e;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  background-color: var(--pf-bg);
+  color: var(--pf-text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.safe-top {
+  padding-top: max(12px, env(safe-area-inset-top));
+}
+
+.safe-bottom {
+  padding-bottom: max(16px, env(safe-area-inset-bottom));
+}
+
+.pf-card {
+  background-color: var(--pf-surface);
+  border: 1px solid var(--pf-border);
+}
+
+.pf-muted-surface {
+  background-color: var(--pf-surface-muted);
+}
+
+.pf-btn-accent {
+  background-color: var(--pf-accent);
+  color: #fff;
+}
+
+.pf-btn-accent:hover:not(:disabled) {
+  background-color: var(--pf-accent-hover);
+}

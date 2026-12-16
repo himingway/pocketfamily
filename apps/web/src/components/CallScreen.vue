@@ -1,0 +1,455 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useAppStore } from "../stores/app";
+import PeerPhoneCamera from "./PeerPhoneCamera.vue";
+import {
+  canUseElementFullscreen,
+  enterElementFullscreen,
+  exitElementFullscreen,
+  isDocumentFullscreen,
+} from "../utils/fullscreen";
+
+const store = useAppStore();
+
+const callRootRef = ref<HTMLDivElement | null>(null);
+const localVideoRef = ref<HTMLVideoElement | null>(null);
+const peerVideoRef = ref<HTMLVideoElement | null>(null);
+const pocket4VideoRef = ref<HTMLVideoElement | null>(null);
+const swapExternalPrimary = ref(false);
+
+// Fullscreen / Immersive state for CallScreen (NEVER uses iOS webkitEnterFullscreen so voice session stays intact)
+const isFullscreen = ref(false);
+const elementFsActive = ref(false);
+const controlsHidden = ref(false);
+const pocket4Fill = ref(false);
+const rotatedLandscape = ref(false);
+const isPortrait = ref(
+  typeof window !== "undefined" ? window.innerHeight >= window.innerWidth : true,
+);
+
+const callMode = computed(() => store.activeCall?.mode ?? "voice");
+const peerName = computed(() => (store.peerRole === "dad" ? "父亲" : "家里"));
+
+const formattedClock = computed(() => {
+  const sec = store.callDurationSec;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+});
+
+const showPocket4Canvas = computed(
+  () => store.localPocket4InCall && store.shouldWatchPocket4,
+);
+
+const isPocket4Primary = computed(() => {
+  if (!showPocket4Canvas.value) return false;
+  return !swapExternalPrimary.value;
+});
+
+const hasAnyVideoStage = computed(
+  () => showPocket4Canvas.value || store.peerVideoExpected || store.cameraEnabled,
+);
+
+const modeBadgeText = computed(() => {
+  if (store.localPocket4InCall) return "外置镜头";
+  if (store.peerVideoExpected || store.cameraEnabled) return "视频通话";
+  return "语音通话";
+});
+
+const pocket4VideoClass = computed(() => {
+  if (!isPocket4Primary.value) {
+    return "absolute top-20 right-4 w-36 aspect-video rounded-2xl object-cover border border-white/25 shadow-lg z-20 cursor-pointer bg-black";
+  }
+  const fit = pocket4Fill.value ? "object-cover" : "object-contain";
+  if (rotatedLandscape.value) {
+    return `absolute top-1/2 left-1/2 w-[100dvh] h-[100vw] -translate-x-1/2 -translate-y-1/2 rotate-90 ${fit} bg-black`;
+  }
+  return `absolute inset-0 w-full h-full ${fit} bg-black`;
+});
+
+function syncElements() {
+  store.registerCallVideoElements({
+    local: localVideoRef.value,
+    peer: peerVideoRef.value,
+    pocket4: pocket4VideoRef.value,
+  });
+}
+
+function handleCameraButton() {
+  // Toggle ONLY this phone's camera — never forces the peer's camera on!
+  void store.toggleCamera();
+}
+
+function handleExternalToggle() {
+  // Toggle Pocket 4 view ONLY on this phone — never hijacks the other person's call view or camera!
+  if (store.localPocket4InCall) {
+    rotatedLandscape.value = false;
+    controlsHidden.value = false;
+  }
+  store.toggleCallPocket4();
+}
+
+function handlePocket4VideoClick() {
+  if (!isPocket4Primary.value) {
+    swapExternalPrimary.value = !swapExternalPrimary.value;
+    return;
+  }
+  controlsHidden.value = !controlsHidden.value;
+}
+
+async function toggleCallFullscreen() {
+  if (isFullscreen.value) {
+    isFullscreen.value = false;
+    controlsHidden.value = false;
+    rotatedLandscape.value = false;
+    if (elementFsActive.value || isDocumentFullscreen()) {
+      elementFsActive.value = false;
+      await exitElementFullscreen();
+    }
+    return;
+  }
+
+  isFullscreen.value = true;
+  if (canUseElementFullscreen(callRootRef.value)) {
+    const entered = await enterElementFullscreen(callRootRef.value, isPocket4Primary.value);
+    elementFsActive.value = entered;
+    if (isPocket4Primary.value) {
+      controlsHidden.value = true;
+    }
+  } else {
+    // iOS Safari / PWA: immersive full-viewport mode without hijacking WebRTC AudioSession
+    elementFsActive.value = false;
+    controlsHidden.value = true;
+  }
+}
+
+function handleFullscreenChange() {
+  if (!isDocumentFullscreen() && elementFsActive.value) {
+    elementFsActive.value = false;
+    isFullscreen.value = false;
+    controlsHidden.value = false;
+    rotatedLandscape.value = false;
+  }
+}
+
+function handleViewportResize() {
+  if (typeof window === "undefined") return;
+  isPortrait.value = window.innerHeight >= window.innerWidth;
+  if (!isPortrait.value && rotatedLandscape.value) {
+    rotatedLandscape.value = false;
+  }
+}
+
+onMounted(() => {
+  syncElements();
+  document.addEventListener("fullscreenchange", handleFullscreenChange);
+  document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
+  window.addEventListener("resize", handleViewportResize);
+  window.addEventListener("orientationchange", handleViewportResize);
+});
+
+watch([localVideoRef, peerVideoRef, pocket4VideoRef], () => {
+  syncElements();
+});
+
+watch(isPocket4Primary, (primary) => {
+  if (!primary) {
+    rotatedLandscape.value = false;
+    controlsHidden.value = false;
+  }
+});
+
+onBeforeUnmount(() => {
+  document.removeEventListener("fullscreenchange", handleFullscreenChange);
+  document.removeEventListener("webkitfullscreenchange", handleFullscreenChange);
+  window.removeEventListener("resize", handleViewportResize);
+  window.removeEventListener("orientationchange", handleViewportResize);
+  if (elementFsActive.value || isDocumentFullscreen()) {
+    void exitElementFullscreen();
+  }
+  store.registerCallVideoElements({ local: null, peer: null, pocket4: null });
+});
+</script>
+
+<template>
+  <div
+    ref="callRootRef"
+    data-testid="active-call-screen"
+    :data-fullscreen="isFullscreen ? 'true' : 'false'"
+    class="fixed inset-0 z-30 bg-neutral-950 text-white flex flex-col overflow-hidden select-none"
+  >
+    <!-- Video Stage -->
+    <div class="relative flex-1 w-full h-full overflow-hidden">
+      <!-- Pocket 4 External HD Video Element (Primary in External Camera Mode on Home) -->
+      <video
+        v-show="showPocket4Canvas && store.pocket4Stream"
+        ref="pocket4VideoRef"
+        data-testid="call-pocket4-video"
+        autoplay
+        playsinline
+        muted
+        :class="pocket4VideoClass"
+        @click="handlePocket4VideoClick"
+      />
+
+      <!-- Peer Interactive Video Element (always muted; peer voice plays via persistent AudioSessionManager HTMLAudioElement) -->
+      <video
+        ref="peerVideoRef"
+        data-testid="call-peer-video"
+        autoplay
+        playsinline
+        muted
+        :class="
+          !store.peerVideoExpected
+            ? 'sr-only'
+            : isPocket4Primary
+              ? controlsHidden
+                ? 'hidden'
+                : 'absolute top-20 right-4 w-28 sm:w-36 aspect-[3/4] rounded-2xl object-cover border border-white/25 shadow-lg z-20 cursor-pointer bg-neutral-900'
+              : 'absolute inset-0 w-full h-full object-cover bg-neutral-950'
+        "
+        @click="isPocket4Primary && (swapExternalPrimary = !swapExternalPrimary)"
+      />
+
+      <!-- Local Camera Floating PiP (portrait & landscape safe) -->
+      <video
+        v-show="store.cameraEnabled && store.localStream && !(isPocket4Primary && controlsHidden)"
+        ref="localVideoRef"
+        data-testid="call-local-video"
+        autoplay
+        playsinline
+        muted
+        :class="
+          isPocket4Primary && store.peerVideoExpected
+            ? 'absolute top-20 left-4 w-24 sm:w-32 aspect-[3/4] rounded-2xl object-cover border border-white/25 shadow-lg z-20 bg-neutral-900'
+            : 'absolute top-20 right-4 w-24 sm:w-32 aspect-[3/4] rounded-2xl object-cover border border-white/25 shadow-lg z-20 bg-neutral-900'
+        "
+      />
+
+      <!-- Voice-only or Waiting-for-video Calm Backdrop -->
+      <div
+        v-if="
+          (!showPocket4Canvas || !store.pocket4Stream) && !store.peerVideoExpected
+        "
+        class="absolute inset-0 flex flex-col items-center justify-center px-6 text-center pointer-events-none"
+      >
+        <div
+          class="w-24 h-24 rounded-full flex items-center justify-center text-3xl font-semibold mb-4 shadow-lg"
+          style="background: var(--pf-accent)"
+        >
+          {{ peerName.slice(0, 1) }}
+        </div>
+        <p class="text-xl font-semibold">{{ peerName }}</p>
+        <p class="text-sm text-neutral-400 mt-1.5">
+          <template v-if="store.localPocket4InCall && !store.presence.pocket4Online">
+            外置镜头暂未推流 · 语音已接通
+          </template>
+          <template v-else-if="store.localPocket4InCall">正在连接 Pocket 4 高清画面...</template>
+          <template v-else-if="callMode === 'voice' && !store.cameraEnabled">语音通话中 · 清晰低延迟</template>
+          <template v-else>对方暂未开启摄像头 · 语音正常</template>
+        </p>
+      </div>
+
+      <!-- Minimal corner tap pill when controls are hidden in immersive Pocket 4 view -->
+      <button
+        v-if="isPocket4Primary && controlsHidden"
+        type="button"
+        data-testid="call-restore-controls-btn"
+        class="absolute top-3 right-3 safe-top z-20 px-3 py-1.5 rounded-full text-xs bg-black/50 text-white/85 backdrop-blur-md"
+        @click="controlsHidden = false"
+      >
+        显示控制栏
+      </button>
+
+      <!-- Top Floating Status Header -->
+      <div
+        v-show="!(isPocket4Primary && controlsHidden)"
+        class="absolute top-0 inset-x-0 px-4 pt-3 safe-top z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/70 to-transparent pb-8"
+      >
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="px-3 py-1 rounded-full text-xs font-medium bg-white/15 backdrop-blur-md shrink-0">
+            {{ modeBadgeText }}
+          </span>
+          <span data-testid="call-timer" class="text-sm font-medium tabular-nums text-white/90 shrink-0">
+            {{ formattedClock }}
+          </span>
+        </div>
+
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            v-if="isPocket4Primary && (isPortrait || rotatedLandscape)"
+            type="button"
+            data-testid="call-rotate-btn"
+            class="px-2.5 py-1.5 rounded-full text-xs backdrop-blur-md transition"
+            :class="rotatedLandscape ? 'bg-amber-400 text-neutral-950 font-medium' : 'bg-white/15 text-white/90'"
+            @click="rotatedLandscape = !rotatedLandscape"
+          >
+            {{ rotatedLandscape ? "竖屏" : "横屏" }}
+          </button>
+
+          <button
+            v-if="isPocket4Primary"
+            type="button"
+            data-testid="call-fit-btn"
+            class="px-2.5 py-1.5 rounded-full text-xs bg-white/15 backdrop-blur-md text-white/90"
+            @click="pocket4Fill = !pocket4Fill"
+          >
+            {{ pocket4Fill ? "适应" : "铺满" }}
+          </button>
+
+          <button
+            v-if="hasAnyVideoStage"
+            type="button"
+            data-testid="call-fullscreen-btn"
+            class="px-2.5 py-1.5 rounded-full text-xs bg-white/15 backdrop-blur-md text-white/90"
+            @click="toggleCallFullscreen()"
+          >
+            {{ isFullscreen ? "退出全屏" : "全屏" }}
+          </button>
+
+          <button
+            type="button"
+            class="px-2.5 py-1.5 rounded-full text-xs bg-white/15 backdrop-blur-md text-white/90"
+            @click="store.diagnosticsOpen = true"
+          >
+            状态
+          </button>
+        </div>
+      </div>
+
+      <!-- Gentle Floating Notices (Autoplay / Weak Network / Reconnecting) -->
+      <div class="absolute bottom-32 inset-x-4 z-20 flex flex-col items-center gap-2 pointer-events-none">
+        <button
+          v-if="store.autoplayBlocked"
+          type="button"
+          data-testid="autoplay-unlock-btn"
+          class="pointer-events-auto px-4 py-2 rounded-full text-xs font-medium bg-amber-500 text-neutral-950 shadow-lg"
+          @click="store.unlockAudioPlayback()"
+        >
+          浏览器限制了声音播放 · 点击恢复通话声音
+        </button>
+
+        <div
+          v-if="store.isReconnectingAny"
+          class="px-4 py-1.5 rounded-full text-xs bg-black/65 text-amber-200 backdrop-blur-md"
+        >
+          网络波动，正在自动恢复连接...
+        </div>
+
+        <div
+          v-if="store.weakNetworkNotice"
+          class="pointer-events-auto flex items-center gap-2 px-4 py-1.5 rounded-full text-xs bg-black/70 text-neutral-100 backdrop-blur-md"
+        >
+          <span>{{ store.weakNetworkNotice }}</span>
+          <button
+            v-if="store.networkAdaptationLevel === 'voice_only_emergency'"
+            type="button"
+            class="underline text-amber-300"
+            @click="store.retryPocket4Watch()"
+          >
+            尝试恢复高清
+          </button>
+        </div>
+
+        <button
+          v-if="store.circuitBreakerNotice"
+          type="button"
+          class="pointer-events-auto px-4 py-2 rounded-full text-xs font-medium bg-red-500/90 text-white shadow-lg"
+          @click="store.manualRebuildAll()"
+        >
+          {{ store.circuitBreakerNotice }}
+        </button>
+      </div>
+
+
+      <!-- Floating Glass Bottom Control Dock -->
+      <div
+        v-show="!(isPocket4Primary && controlsHidden)"
+        class="absolute bottom-0 inset-x-0 px-4 pb-5 safe-bottom z-20 bg-gradient-to-t from-black/80 via-black/40 to-transparent pt-10"
+      >
+        <PeerPhoneCamera v-if="!(isPocket4Primary && controlsHidden)" />
+        <div class="max-w-md mx-auto flex items-center justify-around gap-2 px-3 py-3 rounded-3xl bg-white/10 backdrop-blur-xl border border-white/15">
+          <!-- Mute -->
+          <button
+            type="button"
+            data-testid="call-mute-btn"
+            class="flex flex-col items-center gap-1 min-w-12"
+            @click="store.toggleMute()"
+          >
+            <span
+              class="w-12 h-12 rounded-full flex items-center justify-center transition"
+              :class="store.audioMuted ? 'bg-white text-neutral-950' : 'bg-white/15 text-white'"
+            >
+              {{ store.audioMuted ? "🔇" : "🎙" }}
+            </span>
+            <span class="text-[11px] text-neutral-200">{{ store.audioMuted ? "已静音" : "麦克风" }}</span>
+          </button>
+
+          <!-- Camera Toggle / Upgrade Voice -> Video -->
+          <button
+            type="button"
+            data-testid="call-camera-btn"
+            class="flex flex-col items-center gap-1 min-w-12"
+            @click="handleCameraButton()"
+          >
+            <span
+              class="w-12 h-12 rounded-full flex items-center justify-center transition"
+              :class="store.cameraEnabled ? 'bg-white/15 text-white' : 'bg-white text-neutral-950'"
+            >
+              {{ store.cameraEnabled ? "📹" : "📷" }}
+            </span>
+            <span class="text-[11px] text-neutral-200">
+              {{ store.cameraEnabled ? "关镜头" : "开镜头" }}
+            </span>
+          </button>
+
+          <!-- Flip Camera (when camera is on) -->
+          <button
+            v-if="store.cameraEnabled"
+            type="button"
+            data-testid="call-flip-btn"
+            :disabled="store.switchingCamera"
+            class="flex flex-col items-center gap-1 min-w-12 disabled:opacity-50"
+            @click="store.flipCamera()"
+          >
+            <span class="w-12 h-12 rounded-full bg-white/15 text-white flex items-center justify-center">
+              🔄
+            </span>
+            <span class="text-[11px] text-neutral-200">翻转</span>
+          </button>
+
+          <!-- External Camera Mode Toggle (Local-only view; never alters peer device) -->
+          <button
+            type="button"
+            data-testid="call-external-mode-btn"
+            class="flex flex-col items-center gap-1 min-w-12"
+            @click="handleExternalToggle()"
+          >
+            <span
+              class="w-12 h-12 rounded-full flex items-center justify-center transition"
+              :class="store.localPocket4InCall ? 'bg-amber-400 text-neutral-950' : 'bg-white/15 text-white'"
+            >
+              🎬
+            </span>
+            <span class="text-[11px] text-neutral-200">
+              {{ store.localPocket4InCall ? "关闭Pocket" : "看Pocket" }}
+            </span>
+          </button>
+
+          <!-- Hangup -->
+          <button
+            type="button"
+            data-testid="call-hangup-btn"
+            class="flex flex-col items-center gap-1 min-w-12"
+            @click="store.hangupCall()"
+          >
+            <span class="w-12 h-12 rounded-full bg-red-600 text-white flex items-center justify-center shadow-lg active:scale-95 transition">
+              📞
+            </span>
+            <span class="text-[11px] text-neutral-200">挂断</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
