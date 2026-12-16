@@ -27,6 +27,7 @@ jobs:
     outputs:
       web: ${{ steps.diff.outputs.web }}
       android: ${{ steps.diff.outputs.android }}
+      android_profiles: ${{ steps.diff.outputs.android_profiles }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -72,7 +73,7 @@ jobs:
   android:
     name: Android emulator (${{ matrix.fixture }})
     needs: route
-    if: needs.route.outputs.android == 'true'
+    if: needs.route.outputs.android == 'focused' || needs.route.outputs.android == 'full'
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -81,7 +82,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        fixture: [baseline, handoff, hevc, camera, camera-direct, voice-startup, watch-only]
+        fixture: ${{ fromJSON(needs.route.outputs.android_profiles) }}
     env:
       PF_TEST_PROFILE: ${{ matrix.fixture }}
     steps:
@@ -186,6 +187,7 @@ jobs:
           WANT_WEB: ${{ needs.route.outputs.web }}
           WEB: ${{ needs.web.result }}
           WANT_ANDROID: ${{ needs.route.outputs.android }}
+          ANDROID_PROFILES: ${{ needs.route.outputs.android_profiles }}
           ANDROID: ${{ needs.android.result }}
         run: |
           if [[ "$ROUTE" != success ]]; then
@@ -200,7 +202,14 @@ jobs:
             esac
           }
           check Web "$WANT_WEB" "$WEB"
-          check Android "$WANT_ANDROID" "$ANDROID"
-          if [[ "$WANT_WEB:$WANT_ANDROID" == false:false ]]; then
+          case "$WANT_ANDROID:$ANDROID_PROFILES:$ANDROID" in
+            'none:["baseline"]:skipped') echo 'Android: not affected.' ;;
+            'focused:["baseline","watch-only"]:success')
+              echo 'Android: both focused profiles passed.' ;;
+            'full:["baseline","handoff","hevc","camera","camera-direct","voice-startup","watch-only"]:success')
+              echo 'Android: all seven profiles passed.' ;;
+            *) echo '::error::Android did not complete the exact planned profile set.'; exit 1 ;;
+          esac
+          if [[ "$WANT_WEB:$WANT_ANDROID" == false:none ]]; then
             echo 'No affected Web or Android suite; this is not a test pass.'
           fi

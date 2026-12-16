@@ -6,15 +6,22 @@ or signed-in phone. They do not upload images, APKs, raw logs, or build records.
 
 On ordinary PRs into `main`, the test plan checks the full synthetic merge diff.
 Web, server, shared packages, WebRTC, and test changes run the affected Web
-checks (typecheck, unit, build and Chromium). Android, backend, shared contract,
-and dependency changes that affect the native app run all seven Android
-emulator profiles. CI and unclassified code changes conservatively run relevant
-suites or both. Docs-only updates skip both suites and say so, rather than
-reporting the tests passed. New commits cancel superseded PR runs. GitHub may
-require approval before running workflows from a fork.
+checks (typecheck, unit, build and Chromium). Android presentation-only edits
+to the small call text helper or exact string/color/dimension resources run
+`baseline` and `watch-only` together, including the normal Android JVM and build
+checks. They avoid a second emulator wave. Other native code or tests, call and
+media behavior, shared/backend changes, toolchain, CI, or mixed changes requiring
+Android run all seven emulator profiles. Documentation-only changes recognized
+by CI skip both suites and say so rather than claiming a test pass. New commits
+cancel superseded PR runs. Fork PRs may require approval. Changes in
+`MainActivity` and `PocketPreviewPanel` stay full because those files own app
+and media lifecycle. Extracting genuinely pure presentation code can make a
+future helper eligible after review.
 
 To run both test suites explicitly, use **Actions → Verify public test snapshot
-→ Run workflow → main**. For Docker-affecting updates to `main`, the separate
+→ Run workflow → main**. Always use the full set before treating an Android APK
+as ready for release; a focused green check is not release acceptance.
+For Docker-affecting updates to `main`, the separate
 **Public Docker smoke on main** workflow builds and locally runs Linux amd64
 and arm64 images. It checks the packaged API and PWA, discards the candidate,
 and never publishes it. See [private ACR release](ACR_RELEASE.md) for the
