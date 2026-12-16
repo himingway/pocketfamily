@@ -37,6 +37,7 @@ import type {
 import { defineStore } from "pinia";
 import { computed, ref, shallowRef } from "vue";
 import { ApiClient } from "../services/api";
+import { isPhoneCameraNotConfigured, PhoneCameraPublisher, type PhoneCameraPublisherEvents } from "../services/phone-camera";
 import { detectPushSupport, subscribeBrowserPush, type PushSupportInfo } from "../services/push";
 import { WeakNetworkController, type NetworkAdaptationLevel } from "../services/weak-network";
 import { SignalingWsClient } from "../services/ws-client";
@@ -87,6 +88,9 @@ export const useAppStore = defineStore("pocketfamily", () => {
   const audioMuted = ref(false);
   const audioMuteStrategy = ref<AudioMuteStrategy>("track-enabled");
   const cameraEnabled = ref(false);
+  const phoneCameraLease = shallowRef<symbol | null>(null);
+  const phoneCameraBusy = computed(() => phoneCameraLease.value !== null);
+  let legacyCameraOpenings = 0;
   const cameraFacing = ref<CameraFacingMode>("user");
   const switchingCamera = ref(false);
   const pocket4AudioMuted = ref(true);
@@ -500,6 +504,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
   });
 
   const myVideoExpectedFromCall = computed(() => {
+    if (phoneCameraBusy.value) return false;
     const call = activeCall.value;
     if (!call) return false;
     const intent = cameraIntent.value;
@@ -602,19 +607,18 @@ export const useAppStore = defineStore("pocketfamily", () => {
     return res;
   };
 
-  /** Independent, opt-in video; never reconcile or replace the voice or Pocket sessions here. */
-  function createPeerPhoneCameraReader(
-    onStream: (stream: MediaStream) => void,
-    onFailure: () => void,
-  ): WhepReader | null {
+  /** Same-origin sidecars never modify the voice, legacy camera or Pocket sessions. */
+  function phoneCameraEndpoint(protocol: "whip" | "whep", onNoRoute?: (known: boolean) => void) {
     const callId = activeCall.value?.id;
-    const peer = peerRole.value;
+    const role = protocol === "whip" ? myRole.value : peerRole.value;
     const identity = api.currentAuth?.device.id;
-    if (!isInActiveCall.value || !callId || !peer || !identity) return null;
-    const endpoint = new URL(`/api/rtc/whep/camera/${peer}`, window.location.origin);
-    const ownedSessions = new Set<string>();
-    const sameCall = () => isInActiveCall.value && activeCall.value?.id === callId && peerRole.value === peer;
+    if (!isInActiveCall.value || !callId || !role || !identity) return null;
+    const endpoint = new URL("/api/rtc/" + protocol + "/camera/" + role, window.location.origin);
     const ownDevice = () => api.currentAuth?.device.id === identity;
+    const current = () => isInActiveCall.value && activeCall.value?.id === callId && ownDevice() &&
+      (protocol === "whip" ? myRole.value : peerRole.value) === role &&
+      document.visibilityState !== "hidden" && networkAdaptationLevel.value === "normal";
+    const ownedSessions = new Set<string>();
     const parse = (input: string | URL) => new URL(input, window.location.origin);
     const cameraFetch: typeof fetch = async (input, init) => {
       const url = parse(typeof input === "string" || input instanceof URL ? input : input.url);
@@ -624,7 +628,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
       }
       const opening = (method === "POST" || method === "OPTIONS") && url.href === endpoint.href;
       const sessionControl = (method === "PATCH" || method === "DELETE") && ownedSessions.has(url.href);
-      if ((!opening && !sessionControl) || (method !== "DELETE" && !sameCall())) {
+      if ((!opening && !sessionControl) || (method !== "DELETE" && !current())) {
         return new Response(null, { status: 409 });
       }
       const headers = new Headers(init?.headers);
@@ -638,22 +642,58 @@ export const useAppStore = defineStore("pocketfamily", () => {
           if (of.origin !== endpoint.origin || of.search || of.hash || of.username || of.password
               || !/^\/api\/rtc\/sessions\/[A-Za-z0-9_-]{1,128}$/.test(of.pathname)) throw new Error("Invalid session");
           ownedSessions.add(of.href);
+          if (!current() || init?.signal?.aborted) {
+            if (ownDevice()) {
+              void authedRtcFetch(of.href, { method: "DELETE", redirect: "error", keepalive: true }).catch(() => {});
+            }
+            return new Response(null, { status: 409 });
+          }
         } catch { return new Response(null, { status: 502 }); }
+      }
+      if (method === "OPTIONS" && res.status === 404 && onNoRoute) {
+        const known = await isPhoneCameraNotConfigured(res);
+        if (current()) onNoRoute(known);
+        return new Response(null, { status: 404 });
       }
       if (method === "DELETE" && res.ok) ownedSessions.delete(url.href);
       return res;
     };
+    return { endpoint: endpoint.href, cameraFetch, current };
+  }
+
+  function createPeerPhoneCameraReader(
+    onStream: (stream: MediaStream) => void,
+    onFailure: (reason?: "not-configured" | "no-route") => void,
+  ): WhepReader | null {
+    const binding = phoneCameraEndpoint("whep", (known) => onFailure(known ? "not-configured" : "no-route"));
+    if (!binding?.current()) return null;
     return new WhepReader({
-      endpointUrl: endpoint.href,
+      endpointUrl: binding.endpoint,
       includeAudioTransceiver: false,
       includeVideoTransceiver: true,
-      fetchImpl: cameraFetch,
+      fetchImpl: binding.cameraFetch,
       autoReconnect: true,
+      maxReconnectAttempts: 5,
       deleteOnPageHide: true,
       httpTimeoutMs: 8000,
-      onStreamReady: (stream) => { if (sameCall() && ownDevice()) onStream(stream); },
+      onStreamReady: (stream) => { if (binding.current()) onStream(stream); },
       onError: ({ willRetry }) => { if (!willRetry) onFailure(); },
     });
+  }
+
+  function createPhoneCameraPublisher(events: PhoneCameraPublisherEvents): PhoneCameraPublisher | null {
+    if (phoneCameraBusy.value || legacyCameraOpenings || cameraEnabled.value ||
+        activeCallPublishHasVideo || activeCall.value?.mode !== "voice") return null;
+    const binding = phoneCameraEndpoint("whip");
+    if (!binding?.current()) return null;
+    const lease = Symbol("phoneCamera");
+    phoneCameraLease.value = lease;
+    return new PhoneCameraPublisher(
+      binding.endpoint, binding.cameraFetch,
+      () => binding.current() && phoneCameraLease.value === lease && activeCall.value?.mode === "voice",
+      () => { if (phoneCameraLease.value === lease) phoneCameraLease.value = null; },
+      events,
+    );
   }
 
   // --- Bootstrap & Lifecycle ---
@@ -918,6 +958,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
   }
 
   async function toggleCamera(): Promise<void> {
+    if (phoneCameraBusy.value) return;
     const call = activeCall.value;
     if (!call || !isInActiveCall.value) return;
 
@@ -944,6 +985,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
 
   async function recoverEndedCamera(): Promise<void> {
     if (cameraRecovery) return cameraRecovery;
+    if (phoneCameraBusy.value || !cameraEnabled.value) return;
     const session = publishSession;
     const gen = callGeneration;
     if (!session) return;
@@ -961,9 +1003,11 @@ export const useAppStore = defineStore("pocketfamily", () => {
       if (!attached && current()) pushLog("publish", "warn", "Camera recovered locally; video sender unavailable");
     })();
     cameraRecovery = pending;
+    legacyCameraOpenings += 1;
     try {
       await pending;
     } finally {
+      legacyCameraOpenings -= 1;
       if (cameraRecovery === pending) cameraRecovery = null;
     }
   }
@@ -982,6 +1026,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
     const current = () => gen === callGeneration && operation === cameraSwitchOperation &&
       isInActiveCall.value && publishSession === session && cameraEnabled.value;
     switchingCamera.value = true;
+    legacyCameraOpenings += 1;
     try {
       const nextFacing = await deviceManager.switchCamera({
         onDetachVideoTrack: async () => {
@@ -1003,6 +1048,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
         showToast("切换镜头失败");
       }
     } finally {
+      legacyCameraOpenings -= 1;
       if (operation === cameraSwitchOperation) switchingCamera.value = false;
     }
   }
@@ -1336,7 +1382,12 @@ export const useAppStore = defineStore("pocketfamily", () => {
     let hasVideo = withVideo && myVideoExpectedFromCall.value;
     if (hasVideo) {
       try {
-        await deviceManager.acquireVideoOnly("480p", cameraFacing.value);
+        legacyCameraOpenings += 1;
+        try {
+          await deviceManager.acquireVideoOnly("480p", cameraFacing.value);
+        } finally {
+          legacyCameraOpenings -= 1;
+        }
         if (expectedGen !== callGeneration || !isInActiveCall.value) return;
         if (!myVideoExpectedFromCall.value) {
           deviceManager.releaseVideoOnly();
@@ -1900,6 +1951,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
     audioMuted,
     audioMuteStrategy,
     cameraEnabled,
+    phoneCameraBusy,
     cameraFacing,
     switchingCamera,
     pocket4AudioMuted,
@@ -1959,6 +2011,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
     flipCamera,
     togglePocket4Audio,
     createPeerPhoneCameraReader,
+    createPhoneCameraPublisher,
     toggleCallPocket4,
     toggleDadPocket4Preview,
     retryPocket4Watch,

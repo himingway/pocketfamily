@@ -14,6 +14,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
+import org.json.JSONObject
 
 /** Same-origin, bounded HTTPS dispatcher. No credentials or wire payloads in exceptions. */
 class OkHttpRtcClient @JvmOverloads constructor(
@@ -95,7 +96,8 @@ class OkHttpRtcClient @JvmOverloads constructor(
                                 try { readAnswer(owned.body) } catch (_: IOException) { null }
                             } else null
                             RtcHttpTransport.Reply(owned.code, owned.header("Content-Type"), owned.header("Location"),
-                                owned.header("ETag"), owned.headers("Link"), text)
+                                owned.header("ETag"), owned.headers("Link"), text,
+                                owned.code == 404 && cameraPattern.matches(url.rawPath) && isUnconfigured(owned))
                         }
                     } catch (_: RuntimeException) {
                         result.completeExceptionally(IOException("RTC HTTP response unavailable"))
@@ -117,15 +119,25 @@ class OkHttpRtcClient @JvmOverloads constructor(
         private val cameraPattern = Regex("/api/rtc/(whip|whep)/camera/(dad|home)")
         private val opaqueId = Regex("[A-Za-z0-9_-]{1,128}")
 
-        private fun readAnswer(body: ResponseBody?): String? {
-            if (body == null || body.contentLength() > MAX_ANSWER_BYTES) return null
+        private fun readAnswer(body: ResponseBody?): String? = readBounded(body, MAX_ANSWER_BYTES)
+
+        private fun isUnconfigured(response: Response): Boolean {
+            if (response.body?.contentType()?.subtype != "json") return false
+            return try {
+                val text = readBounded(response.body, 512) ?: return false
+                JSONObject(text).optString("error") == "Camera stream is not configured"
+            } catch (_: Exception) { false }
+        }
+
+        private fun readBounded(body: ResponseBody?, maxBytes: Int): String? {
+            if (body == null || body.contentLength() > maxBytes) return null
             val input = body.byteStream()
             val chunk = ByteArray(8192)
             val buffer = ByteArrayOutputStream()
             while (true) {
                 val n = input.read(chunk)
                 if (n == -1) break
-                if (n > MAX_ANSWER_BYTES - buffer.size()) return null
+                if (n > maxBytes - buffer.size()) return null
                 buffer.write(chunk, 0, n)
             }
             return buffer.toByteArray().toString(Charsets.UTF_8)

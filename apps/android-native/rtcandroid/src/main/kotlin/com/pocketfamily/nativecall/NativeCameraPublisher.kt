@@ -59,7 +59,7 @@ class NativeCameraPublisher(context: Context, pairing: DevicePairing, binding: A
                     return@work
                 }
                 if (reply.status !in 200..299) {
-                    fail(RtcHttpTransport.Failure(reply.status, "camera preflight"))
+                    fail(RtcHttpTransport.Failure(reply.status, "camera preflight", reply.cameraNotConfigured))
                     return@work
                 }
                 try {
@@ -93,6 +93,7 @@ class NativeCameraPublisher(context: Context, pairing: DevicePairing, binding: A
                         else {
                             ready.complete(null)
                             if (sender.get() != null) scheduleDiagnostics()
+                             watchConnection(opened.session)
                         }
                     }
                 } catch (_: RuntimeException) {
@@ -100,6 +101,16 @@ class NativeCameraPublisher(context: Context, pairing: DevicePairing, binding: A
                 }
             }
         }
+    }
+
+    private fun watchConnection(session: CallMediaController.Session): Unit = work {
+        if (!closing.get()) worker.schedule({
+            if (!closing.get()) {
+                if (session.health() == CallMediaController.Health.FAILED) {
+                    fail(IllegalStateException("Camera connection closed"))
+                } else watchConnection(session)
+            }
+        }, 2, TimeUnit.SECONDS)
     }
 
     private fun scheduleDiagnostics() = work {

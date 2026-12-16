@@ -19,6 +19,7 @@ internal class PocketPreviewPanel(
     private val surface: SurfaceViewRenderer,
     private val label: TextView,
     private val button: Button,
+    private val onWatchChanged: (Boolean) -> Unit,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private var binder: VoiceCallService.LocalBinder? = null
@@ -29,6 +30,8 @@ internal class PocketPreviewPanel(
     private var generation = 0L
     private var timer: Runnable? = null
 
+    val isWatching: Boolean get() = requested
+
     fun toggle(source: VoiceCallService.LocalBinder?) {
         if (requested) stop()
         else if (source != null) {
@@ -36,6 +39,7 @@ internal class PocketPreviewPanel(
             requested = true
             recovery.reset()
             button.text = "关闭 Pocket 4"
+            onWatchChanged(true)
             begin()
         }
     }
@@ -47,6 +51,7 @@ internal class PocketPreviewPanel(
         button.text = "观看 Pocket 4"
         label.text = ""
         label.visibility = View.GONE
+        onWatchChanged(false)
     }
 
     private fun begin() {
@@ -114,6 +119,7 @@ internal class PocketPreviewPanel(
             binder = null
             button.text = "观看 Pocket 4"
             show("暂时没有画面。请确认 Pocket 4 正在推流，或检查视频格式。")
+            onWatchChanged(false)
             return
         }
         show(if (status == 404) "正在等待 Pocket 4 推流…" else "画面中断，正在重试…")
