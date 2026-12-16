@@ -8,15 +8,19 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.text.InputType
 import android.view.View
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import com.pocketfamily.nativecall.ForegroundCameraGate
 import com.pocketfamily.nativecall.NativeCameraPublisher
@@ -25,9 +29,13 @@ import com.pocketfamily.nativecall.VoiceCallSession
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.CompletionStage
-import org.webrtc.SurfaceViewRenderer
 
 class MainActivity : Activity() {
+    private lateinit var home: FamilyHomeView
+    private lateinit var settings: LinearLayout
+    private lateinit var settingsToggle: Button
+    private lateinit var pairedHost: TextView
+    private var removeFullscreenBack: (() -> Unit)? = null
     private lateinit var origin: EditText
     private lateinit var invite: EditText
     private lateinit var label: TextView
@@ -55,6 +63,7 @@ class MainActivity : Activity() {
     private var cameraCallId: String? = null
     private var cameraPermissionPending = false
     private lateinit var cameraButton: Button
+    private lateinit var peerCamera: PeerPhoneCameraPanel
     private var routePicker: AlertDialog? = null
     private lateinit var cameraStatus: TextView
 
@@ -69,6 +78,8 @@ class MainActivity : Activity() {
 
         override fun onServiceDisconnected(component: ComponentName) {
             updateCamera(null)
+            preview.stop()
+            home.watchButton.isEnabled = false
             session = null
             label.text = "通话服务未连接。"
         }
@@ -80,70 +91,153 @@ class MainActivity : Activity() {
     }
 
     private fun build() {
-        val scroll = ScrollView(this)
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val pad = (20 * resources.displayMetrics.density).toInt()
-        root.setPadding(pad, pad, pad, pad)
-        scroll.addView(root)
-        root.addView(TextView(this).apply {
-            text = "PocketFamily · 原生语音"
-            textSize = 24f
-        })
-        label = TextView(this).apply {
+        home = FamilyHomeView(this, watch = { preview.toggle(session) },
+            expand = { setPocketFullscreen(true) }, collapse = { setPocketFullscreen(false) })
+        preview = PocketPreviewPanel(home.surface, home.status, home.watchButton) { requested ->
+            home.updateWatching(requested)
+            if (!requested) setPocketFullscreen(false)
+        }
+        home.watchButton.isEnabled = false
+        label = home.copy("正在读取本地配对…").apply {
             tag = "native_pairing_status"
-            text = "正在读取本地配对…"
-            setPadding(0, pad, 0, pad)
-        }.also(root::addView)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
 
-        val fields = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }.also(root::addView)
+        val fields = home.card("连接家庭设备")
         setup = fields
-        origin = EditText(this).apply {
+        home.space(fields, home.copy("输入家庭服务器地址和一次性配对码。"), 5)
+        origin = home.field().apply {
             tag = "native_pairing_origin"
             setSingleLine(true)
             hint = "https://家庭服务器域名"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        }.also(fields::addView)
-        invite = EditText(this).apply {
+        }.also { home.space(fields, it, 14) }
+        invite = home.field().apply {
             setSingleLine(true)
             hint = "一次性配对码"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-        }.also(fields::addView)
-        pair = button(fields, "配对并连接", ::pair)
+        }.also { home.space(fields, it) }
+        pair = button(fields, "配对并连接", ::pair, FamilyHomeView.Tone.PRIMARY)
 
-        val actions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }.also(root::addView)
+        val actions = home.card("语音通话")
         accounts = actions
-        call = button(actions, "发起语音通话") { withMic(null) }
-        accept = button(actions, "接听语音") { incomingCallId?.let(::withMic) }
-        hangup = button(actions, "结束 / 拒接") { session?.hangup() }
-        mute = button(actions, "静音") { session?.mute() }
+        call = button(actions, "发起语音通话", { withMic(null) }, FamilyHomeView.Tone.PRIMARY)
+        accept = button(actions, "接听语音", { incomingCallId?.let(::withMic) }, FamilyHomeView.Tone.PRIMARY)
+        hangup = button(actions, "结束 / 拒接", { session?.hangup() }, FamilyHomeView.Tone.DANGER)
+        mute = button(actions, "静音", { session?.mute() })
         route = button(actions, "音频输出", ::chooseRoute)
-        activeRoute = TextView(this).apply { tag = "native_active_route" }.also(actions::addView)
-        val pocket = button(actions, "观看 Pocket 4") { preview.toggle(session) }
-        val pocketStatus = TextView(this).apply {
-            tag = "native_pocket_status"
-            visibility = View.GONE
-        }.also(actions::addView)
-        val pocketSurface = SurfaceViewRenderer(this).apply { visibility = View.GONE }
-        val previewHeight = (220 * resources.displayMetrics.density).toInt()
-        actions.addView(pocketSurface, LinearLayout.LayoutParams(-1, previewHeight))
-        preview = PocketPreviewPanel(pocketSurface, pocketStatus, pocket)
-        cameraButton = button(actions, "开启手机摄像头", ::toggleCamera).apply { visibility = View.GONE }
-        cameraStatus = TextView(this).apply {
+        activeRoute = home.copy("").apply { tag = "native_active_route" }
+        home.space(actions, activeRoute, 5)
+        cameraButton = button(actions, "开启视频", ::toggleCamera).apply { visibility = View.GONE }
+        cameraStatus = home.copy("").apply {
             tag = "native_camera_status"
             visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPadding(0, home.dp(5), 0, home.dp(2))
         }.also(actions::addView)
-        forget = button(actions, "清除此机配对", ::confirmForget)
+        peerCamera = PeerPhoneCameraPanel(this, observer).also { actions.addView(it.view) }
+        val manage = home.vertical().apply { visibility = View.GONE }
+        settings = manage
+        settingsToggle = home.makeButton("本机设置", FamilyHomeView.Tone.SECONDARY) {
+            val opened = manage.visibility != View.VISIBLE
+            manage.visibility = if (opened) View.VISIBLE else View.GONE
+            settingsToggle.text = if (opened) "收起本机设置" else "本机设置"
+        }
+        pairedHost = home.copy("")
+        home.space(manage, pairedHost)
+        forget = button(manage, "清除此机配对", ::confirmForget, FamilyHomeView.Tone.DANGER)
+
+        val voiceContent = home.vertical()
+        voiceContent.addView(label)
+        home.space(voiceContent, actions)
+        home.space(voiceContent, settingsToggle, 13)
+        home.space(voiceContent, manage)
+        // The one status view stays in the hierarchy during pairing and voice transitions.
+        settingsToggle.visibility = View.GONE
+        home.details.addView(voiceContent)
+        home.space(home.details, fields, 10)
         setup.visibility = View.GONE
         accounts.visibility = View.GONE
-        setContentView(scroll)
+        home.root.isFocusableInTouchMode = true
+        home.root.requestFocus()
+        home.root.setOnApplyWindowInsetsListener { _, insets ->
+            home.applyInsets(insets)
+            insets
+        }
+        configureWindow()
+        setContentView(home.root)
+        // PhoneWindow only installs its decor when content is attached.
+        styleSystemBars()
+        home.root.requestApplyInsets()
     }
 
-    private fun button(parent: LinearLayout, caption: String, action: Runnable): Button =
-        Button(this).apply {
-            text = caption
-            setOnClickListener { action.run() }
-        }.also(parent::addView)
+    private fun button(
+        parent: LinearLayout,
+        caption: String,
+        action: () -> Unit,
+        tone: FamilyHomeView.Tone = FamilyHomeView.Tone.SECONDARY,
+    ): Button = home.makeButton(caption, tone, action).also { home.space(parent, it) }
+
+    private fun configureWindow() {
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.TRANSPARENT
+    }
+
+    // Expanded video keeps status/navigation visible so system Back and first-use navigation
+    // work normally. Only icon contrast changes; never request immersive mode or new focus.
+    @Suppress("DEPRECATION")
+    private fun styleSystemBars() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.decorView.windowInsetsController?.let { controller ->
+                val light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                controller.setSystemBarsAppearance(if (home.expanded) 0 else light, light)
+            }
+        } else {
+            val layout = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            val bars = if (home.expanded) 0 else
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            window.decorView.systemUiVisibility = layout or bars
+        }
+    }
+
+    private fun setPocketFullscreen(expanded: Boolean) {
+        if (home.expanded == expanded || (expanded && (!visible || !preview.isWatching))) return
+        home.setExpanded(expanded)
+        styleSystemBars()
+        removeFullscreenBack?.invoke()
+        removeFullscreenBack = null
+        if (expanded && Build.VERSION.SDK_INT >= 33) {
+            val dispatcher = onBackInvokedDispatcher
+            val callback = android.window.OnBackInvokedCallback { setPocketFullscreen(false) }
+            dispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
+            removeFullscreenBack = { dispatcher.unregisterOnBackInvokedCallback(callback) }
+        }
+    }
+
+    @Deprecated("Called on Android 12L and older")
+    override fun onBackPressed() {
+        if (home.expanded) setPocketFullscreen(false)
+        else super.onBackPressed()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        home.reflow()
+        home.root.requestApplyInsets()
+    }
 
     override fun onStart() {
         super.onStart()
@@ -157,19 +251,27 @@ class MainActivity : Activity() {
         val server = origin.text.toString().trim()
         val code = invite.text.toString()
         invite.setText("")
+        getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(invite.windowToken, 0)
+        home.root.requestFocus()
         owner.pair(server, code)
     }
 
     private fun render(state: VoiceCallService.State) {
         if (!visible) return
         val paired = state.host != null
+        if (state.incomingCallId != null && state.incomingCallId != incomingCallId) setPocketFullscreen(false)
         incomingCallId = state.incomingCallId
+        home.updatePairing(!state.loading && paired)
+        home.watchButton.isEnabled = paired && !state.loading && state.call != VoiceCallSession.Screen.AUTH_UNAVAILABLE
+        settingsToggle.visibility = if (!state.loading && paired) View.VISIBLE else View.GONE
         updateCamera(if (paired) state.cameraCallId else null)
         setup.visibility = if (!state.loading && !paired) View.VISIBLE else View.GONE
         accounts.visibility = if (!state.loading && paired) View.VISIBLE else View.GONE
         pair.isEnabled = !state.loading && !state.pairing && session != null
         if (!paired) {
             preview.stop()
+            settings.visibility = View.GONE
+            settingsToggle.text = "本机设置"
             label.text = state.notice ?: when {
                 state.loading -> "正在读取本地配对…"
                 state.pairing -> "正在配对…"
@@ -189,8 +291,9 @@ class MainActivity : Activity() {
             VoiceCallSession.Screen.AUTH_UNAVAILABLE -> "配对不可用或设备已被替换"
             else -> "信令未连接"
         }
+        pairedHost.text = state.host
         label.text = buildString {
-            append(status).append('\n').append(state.host)
+            append(status)
             if (state.backgroundEnabled) append("\n后台语音保护已开启")
             state.notice?.let { append('\n').append(it) }
         }
@@ -204,6 +307,11 @@ class MainActivity : Activity() {
         activeRoute.visibility = route.visibility
         if (canRoute) activeRoute.text = "当前输出：" + state.route
         mute.text = if (state.muted) "取消静音" else "静音"
+        mute.isSelected = state.muted
+        call.visibility = if (hangup.isEnabled || accept.isEnabled) View.GONE else View.VISIBLE
+        accept.visibility = if (accept.isEnabled) View.VISIBLE else View.GONE
+        hangup.visibility = if (hangup.isEnabled) View.VISIBLE else View.GONE
+        mute.visibility = if (mute.isEnabled) View.VISIBLE else View.GONE
         forget.isEnabled = !hangup.isEnabled && !state.backgroundEnabled
     }
 
@@ -233,10 +341,11 @@ class MainActivity : Activity() {
         }
         cameraCallId = currentCall
         cameraGate.update(currentCall, visible)
+        peerCamera.bind(if (visible) session else null, if (visible) currentCall else null)
         val showCamera = visible && currentCall != null
         cameraButton.visibility = if (showCamera) View.VISIBLE else View.GONE
         cameraStatus.visibility = if (showCamera && cameraStatus.text.isNotEmpty()) View.VISIBLE else View.GONE
-        cameraButton.text = if (cameraStream == null) "开启手机摄像头" else "关闭手机摄像头"
+        cameraButton.text = if (cameraStream == null) "开启视频" else "关闭视频"
         cameraButton.isEnabled = !cameraPermissionPending
     }
 
@@ -250,11 +359,13 @@ class MainActivity : Activity() {
         if (cameraStream != null) {
             cameraTicket = null
             cameraGate.stop()
+            peerCamera.stop()
             cameraText("")
             return
         }
         if (permissionWork != null) return
         cameraTicket = cameraGate.request() ?: return
+        peerCamera.start()
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             cameraPermissionPending = true
             cameraButton.isEnabled = false
@@ -272,7 +383,7 @@ class MainActivity : Activity() {
             return
         }
         if (!cameraGate.permissionResult(ticket, granted) || !cameraGate.begin(ticket)) {
-            cameraText(if (granted) "" else "未取得摄像头权限，语音不受影响。")
+            cameraText(if (granted) "" else "未取得摄像头权限，仍可看对方，语音不受影响。")
             return
         }
         val started = owner.openCamera(observer, cameraCallId)
@@ -300,9 +411,12 @@ class MainActivity : Activity() {
                 }
                 cameraGate.failed(ticket)
                 val cause = if (error is CompletionException) error.cause else error
-                val unconfigured = cause is RtcHttpTransport.Failure && cause.status == 404
-                cameraText(if (unconfigured) "服务器尚未开启手机摄像头回传；语音不受影响。"
-                    else "未能开启摄像头；语音不受影响。")
+                val failure = cause as? RtcHttpTransport.Failure
+                cameraText(when {
+                    failure?.cameraNotConfigured == true -> "服务器尚未开启本机摄像头，语音仍可使用。"
+                    failure?.status == 404 -> "服务器没有提供可用的本机摄像头接口，请检查版本或视频配置。"
+                    else -> "未能开启本机摄像头，语音仍可使用。"
+                })
             }
         }
         started.stopped().whenComplete { _, _ ->

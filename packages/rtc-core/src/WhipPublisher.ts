@@ -21,6 +21,8 @@ import { ReconnectController } from "./ReconnectController";
 export interface WhipPublisherOptions {
   endpointUrl: string;
   getStream: () => MediaStream | null;
+  /** Phone-camera sidecar: negotiate exactly one send-only video section, never audio. */
+  videoOnly?: boolean;
   /** Stay idle when the caller intentionally has no media, e.g. detached microphone only. */
   allowEmptyStream?: () => boolean;
   auth?: AuthCredentials;
@@ -268,7 +270,8 @@ export class WhipPublisher {
 
   private currentLiveStream(): MediaStream | null {
     const stream = this.options.getStream();
-    if (stream?.getTracks().some((track) => track.readyState !== "ended")) return stream;
+    const tracks = this.options.videoOnly ? stream?.getVideoTracks() : stream?.getTracks();
+    if (tracks?.some((track) => track.readyState !== "ended")) return stream;
     if (this.options.allowEmptyStream?.()) {
       this.setState("idle");
       return null;
@@ -325,13 +328,19 @@ export class WhipPublisher {
     this.queuedCandidates = [];
     this.patchChain = Promise.resolve();
 
-    for (const track of stream.getTracks()) {
-      if (track.readyState === "ended") continue;
-      const sender = pc.addTrack(track, stream);
-      if (track.kind === "video") {
-        this.videoSender = sender;
-      } else if (track.kind === "audio") {
-        this.audioSender = sender;
+    if (this.options.videoOnly) {
+      const video = stream.getVideoTracks().find((track) => track.readyState === "live");
+      if (!video) throw new Error("No active camera track to publish");
+      this.videoSender = pc.addTransceiver(video, { direction: "sendonly", streams: [stream] }).sender;
+    } else {
+      for (const track of stream.getTracks()) {
+        if (track.readyState === "ended") continue;
+        const sender = pc.addTrack(track, stream);
+        if (track.kind === "video") {
+          this.videoSender = sender;
+        } else if (track.kind === "audio") {
+          this.audioSender = sender;
+        }
       }
     }
 

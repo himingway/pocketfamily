@@ -22,7 +22,7 @@ public final class SignalingSocketTest {
         var mute = SignalingSocket.encode(SignalingSocket.Command.SET_MUTED, "fixture-call", true);
         assertEquals("call:media_state", mute.getString("type"));
         assertTrue(mute.getBoolean("audioMuted"));
-        assertFalse(mute.getBoolean("videoEnabled"));
+        assertFalse("Microphone toggles never change either phone camera", mute.has("videoEnabled"));
     }
 
     @Test public void refusesStaleOrUnboundedCommandIdentifiers() {

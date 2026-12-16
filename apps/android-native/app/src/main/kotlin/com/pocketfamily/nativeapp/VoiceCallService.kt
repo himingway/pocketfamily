@@ -20,6 +20,7 @@ import com.pocketfamily.nativecall.DevicePairing
 import com.pocketfamily.nativecall.NativeCameraPublisher
 import com.pocketfamily.nativecall.PairingHttpGateway
 import com.pocketfamily.nativecall.PairingVault
+import com.pocketfamily.nativecall.PeerPhoneCameraStream
 import com.pocketfamily.nativecall.PocketVideoStream
 import com.pocketfamily.nativecall.RefreshHttpGateway
 import com.pocketfamily.nativecall.VoiceCallSession
@@ -65,7 +66,7 @@ class VoiceCallService : Service() {
         }
 
         fun openCamera(owner: Observer, callId: String?): NativeCameraPublisher? {
-            if (destroyed || observer !== owner || voice == null || screen != VoiceCallSession.Screen.IN_CALL ||
+            if (destroyed || observer !== owner || voice == null ||
                 callId == null || callId != cameraCallId() ||
                 checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return null
             val device = profile ?: return null
@@ -84,8 +85,27 @@ class VoiceCallService : Service() {
             else value.close()
         }
 
+        fun openPeerCamera(owner: Observer, callId: String, sink: VideoSink): PeerPhoneCameraStream? {
+            if (destroyed || observer !== owner || callId != cameraCallId()) return null
+            val device = profile ?: return null
+            val current = binding ?: return null
+            releasePeerCamera()
+            return PeerPhoneCameraStream(this@VoiceCallService, device, current, callId, sink).also {
+                peerCamera = it
+                peerCameraCall = callId
+            }
+        }
+
+        fun closePeerCamera(value: PeerPhoneCameraStream) {
+            if (peerCamera === value) releasePeerCamera()
+            else value.close()
+        }
+
         fun attach(next: Observer) {
-            if (observer !== next) releaseCamera()
+            if (observer !== next) {
+                releaseCamera()
+                releasePeerCamera()
+            }
             observer = next
             publish()
         }
@@ -94,6 +114,7 @@ class VoiceCallService : Service() {
             if (observer !== previous) return
             observer = null
             releaseCamera()
+            releasePeerCamera()
         }
 
         fun pair(origin: String, invite: String) = pairDevice(origin, invite)
@@ -135,6 +156,8 @@ class VoiceCallService : Service() {
     private var pocket: PocketVideoStream? = null
     private var camera: NativeCameraPublisher? = null
     private var activeCameraCall: String? = null
+    private var peerCamera: PeerPhoneCameraStream? = null
+    private var peerCameraCall: String? = null
     private var cameraHangupFence: String? = null
     private var observer: Observer? = null
     private var audio: AudioManager? = null
@@ -185,6 +208,8 @@ class VoiceCallService : Service() {
     override fun onUnbind(intent: Intent?): Boolean {
         observer = null
         releasePocket()
+        releaseCamera()
+        releasePeerCamera()
         return false
     }
 
@@ -281,6 +306,7 @@ class VoiceCallService : Service() {
     private fun endCall(expectedId: String? = null) {
         cameraHangupFence = voice?.activeCallId()
         releaseCamera()
+        releasePeerCamera()
         pending = false
         generation++
         voice?.end(expectedId)
@@ -299,7 +325,9 @@ class VoiceCallService : Service() {
         if (destroyed || epoch != credentialEpoch) return
         screen = call
         incomingCallId = ring
-        if (camera != null && activeCameraCall != cameraCallId()) releaseCamera()
+        val videoCall = cameraCallId()
+        if (camera != null && activeCameraCall != videoCall) releaseCamera()
+        if (peerCamera != null && peerCameraCall != videoCall) releasePeerCamera()
         muted = nextMuted
         if (call == VoiceCallSession.Screen.AUTH_UNAVAILABLE) releasePocket()
         val audioActive = call == VoiceCallSession.Screen.CONNECTING || call.hasVoiceOutput() ||
@@ -464,7 +492,7 @@ class VoiceCallService : Service() {
     }
 
     private fun cameraCallId(): String? {
-        val id = if (screen == VoiceCallSession.Screen.IN_CALL) voice?.activeCallId() else null
+        val id = if (screen.canMute()) voice?.activeCallId() else null
         return if (id == cameraHangupFence) null else id
     }
 
@@ -475,10 +503,18 @@ class VoiceCallService : Service() {
         retired?.close()
     }
 
+    private fun releasePeerCamera() {
+        val retired = peerCamera
+        peerCamera = null
+        peerCameraCall = null
+        retired?.close()
+    }
+
     private fun releaseVoice() {
         incomingCallId = null
         pendingAcceptId = null
         releaseCamera()
+        releasePeerCamera()
         cameraHangupFence = null
         releasePocket()
         synchronized(credentialGuard) { credentialEpoch++ }

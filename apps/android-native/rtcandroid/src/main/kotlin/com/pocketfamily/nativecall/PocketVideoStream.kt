@@ -10,12 +10,14 @@ import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.VideoSink
 
-/** Independent receive-only Pocket stream. Does not own the call or microphone. */
-class PocketVideoStream(
+/** Independent, video-only WHEP connection. No call, Pocket source or microphone ownership. */
+private class VideoOnlyReceiver(
     context: Context,
     pairing: DevicePairing,
     authenticated: RtcHttpTransport.Http,
     sink: VideoSink,
+    kind: CallMediaController.Leg,
+    callId: String,
 ) : AutoCloseable {
     private val closing = AtomicBoolean()
     private val worker = Executors.newSingleThreadScheduledExecutor()
@@ -25,9 +27,6 @@ class PocketVideoStream(
     private val frameGuard = Any()
     private var factory: PeerConnectionFactory? = null
     private var leg: CallMediaController.Session? = null
-
-    constructor(context: Context, pairing: DevicePairing, binding: AuthSession.Binding, sink: VideoSink) :
-        this(context, pairing, OkHttpRtcClient(pairing.origin, binding), sink)
 
     init {
         val app = context.applicationContext
@@ -54,10 +53,10 @@ class PocketVideoStream(
                     })
                 }
                 val transport = RtcHttpTransport(RtcWire(pairing.origin), pairing.role, authenticated, adapter, worker)
-                val start = transport.open("pocket-preview", CallMediaController.Leg.WHEP_POCKET, false)
+                val start = transport.open(callId, kind, false)
                 leg = start.session
                 val expiry = worker.schedule({
-                    if (ready.completeExceptionally(IllegalStateException("No decoded Pocket frame"))) close()
+                    if (ready.completeExceptionally(IllegalStateException("No decoded video frame"))) close()
                 }, 36, TimeUnit.SECONDS)
                 start.ready.thenCompose { firstFrame }.whenComplete { _, error ->
                     if (!closing.get()) {
@@ -70,11 +69,17 @@ class PocketVideoStream(
                 }
                 ready.whenComplete { _, _ -> expiry.cancel(false) }
             } catch (unavailable: RuntimeException) {
-                codecs.completeExceptionally(unavailable)
-                ready.completeExceptionally(unavailable)
-                close()
+                unavailable(unavailable)
+            } catch (unavailable: LinkageError) {
+                unavailable(unavailable)
             }
         }
+    }
+
+    private fun unavailable(error: Throwable) {
+        codecs.completeExceptionally(error)
+        ready.completeExceptionally(error)
+        close()
     }
 
     fun supportedCodecs(): CompletionStage<List<String>> = codecs
@@ -96,4 +101,42 @@ class PocketVideoStream(
             }
         }
     }
+}
+
+/** Independent read-only Pocket 4 view; unaffected by either phone camera. */
+class PocketVideoStream(
+    context: Context,
+    pairing: DevicePairing,
+    authenticated: RtcHttpTransport.Http,
+    sink: VideoSink,
+) : AutoCloseable {
+    private val receiver = VideoOnlyReceiver(
+        context, pairing, authenticated, sink, CallMediaController.Leg.WHEP_POCKET, "pocket-preview",
+    )
+
+    constructor(context: Context, pairing: DevicePairing, binding: AuthSession.Binding, sink: VideoSink) :
+        this(context, pairing, OkHttpRtcClient(pairing.origin, binding), sink)
+
+    fun supportedCodecs(): CompletionStage<List<String>> = receiver.supportedCodecs()
+    fun ready(): CompletionStage<Void> = receiver.ready()
+    override fun close() = receiver.close()
+}
+
+/** Only the paired opposite role's video, authorized by the exact foreground call ID. */
+class PeerPhoneCameraStream(
+    context: Context,
+    pairing: DevicePairing,
+    authenticated: RtcHttpTransport.Http,
+    callId: String,
+    sink: VideoSink,
+) : AutoCloseable {
+    private val receiver = VideoOnlyReceiver(
+        context, pairing, authenticated, sink, CallMediaController.Leg.WHEP_CAMERA, callId,
+    )
+
+    constructor(context: Context, pairing: DevicePairing, binding: AuthSession.Binding, callId: String, sink: VideoSink) :
+        this(context, pairing, OkHttpRtcClient(pairing.origin, binding), callId, sink)
+
+    fun ready(): CompletionStage<Void> = receiver.ready()
+    override fun close() = receiver.close()
 }
