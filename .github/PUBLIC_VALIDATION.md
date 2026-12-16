@@ -1,16 +1,35 @@
-# Public validation only
+# Public tests and build verification
 
-This snapshot has no shipment, registry, or deployment pipeline. It does not need
-repository secrets, a home server or a signed-in phone. Do not add production
-credentials, domains, private configuration, historical artifacts or logs.
+The public PR tests and `main` Docker smoke workflow use disposable hosted
+runners. They need no ACR credentials, home server, production configuration,
+or signed-in phone. They do not upload images, APKs, raw logs, or build records.
 
-After reviewing the snapshot contents, manually select **Actions → Verify public
-test snapshot → Run workflow → main**. Uploading source does not start it. The
-workflow uses eight standard GitHub-hosted Ubuntu jobs: one Chromium/Web job and
-seven independent Android API 35 x86_64 emulator profiles. Hardware acceleration
-is checked before emulator startup. The camera-direct profile uses the disposable
-runner interface for its Chromium-to-test-fixture bridge, not an external camera
-or NAT path. Other endpoints are localhost or the emulator's host alias.
+On ordinary PRs into `main`, the test plan checks the full synthetic merge diff.
+Web, server, shared packages, WebRTC, and test changes run the affected Web
+checks (typecheck, unit, build and Chromium). Android presentation-only edits
+to the small call text helper or exact string/color/dimension resources run
+`baseline` and `watch-only` together, including the normal Android JVM and build
+checks. They avoid a second emulator wave. Other native code or tests, call and
+media behavior, shared/backend changes, toolchain, CI, or mixed changes requiring
+Android run all seven emulator profiles. Documentation-only changes recognized
+by CI skip both suites and say so rather than claiming a test pass. New commits
+cancel superseded PR runs. Fork PRs may require approval. Changes in
+`MainActivity` and `PocketPreviewPanel` stay full because those files own app
+and media lifecycle. Extracting genuinely pure presentation code can make a
+future helper eligible after review.
+
+To run both test suites explicitly, use **Actions → Verify public test snapshot
+→ Run workflow → main**. Always use the full set before treating an Android APK
+as ready for release; a focused green check is not release acceptance.
+For Docker-affecting updates to `main`, the separate
+**Public Docker smoke on main** workflow builds and locally runs Linux amd64
+and arm64 images. It checks the packaged API and PWA, discards the candidate,
+and never publishes it. See [private ACR release](ACR_RELEASE.md) for the
+separate, manual-only publishing workflow.
+
+The camera-direct profile uses a disposable runner interface for its
+Chromium-to-fixture bridge, not a real camera or WAN path. Other media endpoints
+are localhost or the emulator's host alias.
 
 - `baseline` / `hevc`: two-way RTP, playback, teardown, one-way failure controls,
   signaling identity checks.
