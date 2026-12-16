@@ -6,7 +6,9 @@ import static org.junit.Assume.assumeTrue;
 
 import android.Manifest;
 import android.app.NotificationManager;
+import android.app.UiAutomation;
 import android.content.Context;
+import android.content.res.Configuration;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
@@ -18,7 +20,6 @@ import android.util.Log;
 import android.view.PixelCopy;
 import android.view.SurfaceView;
 import android.view.View;
-import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.TextView;
 import androidx.lifecycle.Lifecycle;
@@ -31,6 +32,7 @@ import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
@@ -62,7 +64,9 @@ public final class PocketWatchTest {
                 args.getString("pfStackAppHome"), "CI home watch only"), 12);
         assertEquals(RtcWire.Role.HOME, home.role);
         vault.store(home);
+        var automation = InstrumentationRegistry.getInstrumentation().getUiAutomation();
         try {
+            assertTrue(automation.setRotation(UiAutomation.ROTATION_FREEZE_0));
             noCapture();
             assertTrue(state(false, 0));
             shell("input keyevent KEYCODE_WAKEUP");
@@ -97,6 +101,10 @@ public final class PocketWatchTest {
                 change("start");
                 playing(app);
 
+                checkFullscreen(app, automation);
+                assertTrue(button(app, "全屏", true));
+                await("Fullscreen before pressing Home", 8,
+                        () -> button(app, "退出全屏", false) && coversWindow(app));
                 shell("input keyevent KEYCODE_HOME");
                 await("Home must stop the foreground Activity", 12,
                         () -> app.getState() == Lifecycle.State.CREATED);
@@ -128,7 +136,92 @@ public final class PocketWatchTest {
                 assertTrue(button(app, "观看 Pocket 4", false));
                 noCapture();
             }
-        } finally { vault.clear(); }
+        } finally {
+            automation.setRotation(UiAutomation.ROTATION_UNFREEZE);
+            vault.clear();
+        }
+    }
+
+    private void checkFullscreen(ActivityScenario<MainActivity> app, UiAutomation automation) throws Exception {
+        assertTrue(button(app, "关闭 Pocket 4", false));
+        int portraitInline = surfaceSize(app).height();
+        var original = new AtomicReference<SurfaceView>();
+        var originalUi = new AtomicReference<MainActivity>();
+        app.onActivity(activity -> {
+            originalUi.set(activity);
+            original.set(activity.getWindow().getDecorView().findViewWithTag("native_pocket_surface"));
+        });
+        assertNotNull(original.get());
+        int viewer = readState().getInt("viewerOrdinal");
+        assertTrue(viewer > 0);
+        assertTrue(button(app, "全屏", true));
+        await("Fullscreen shows an explicit exit and fills the portrait window", 10,
+                () -> button(app, "退出全屏", false) && coversWindow(app));
+        assertTrue("Fullscreen must enlarge the renderer", surfaceSize(app).height() > portraitInline);
+        assertFalse(button(app, "结束 / 拒接", false));
+        checkUnchangedPreview(app, originalUi.get(), original.get(), viewer);
+
+        assertTrue(automation.setRotation(UiAutomation.ROTATION_FREEZE_90));
+        await("Fullscreen responds to landscape rotation", 12, () -> landscape(app) && coversWindow(app));
+        checkUnchangedPreview(app, originalUi.get(), original.get(), viewer);
+        assertTrue(button(app, "退出全屏", true));
+        await("Explicit exit restores usable landscape controls", 12,
+                () -> button(app, "全屏", false) && !coversWindow(app));
+        checkUnchangedPreview(app, originalUi.get(), original.get(), viewer);
+
+        assertTrue(button(app, "全屏", true));
+        await("Fullscreen can be opened again", 8, () -> coversWindow(app));
+        assertTrue(automation.setRotation(UiAutomation.ROTATION_FREEZE_0));
+        await("Fullscreen responds back to portrait", 12, () -> !landscape(app) && coversWindow(app));
+        checkUnchangedPreview(app, originalUi.get(), original.get(), viewer);
+        shell("input keyevent KEYCODE_BACK");
+        await("System Back collapses fullscreen instead of leaving the app", 12,
+                () -> app.getState() == Lifecycle.State.RESUMED && button(app, "全屏", false) && !coversWindow(app));
+        checkUnchangedPreview(app, originalUi.get(), original.get(), viewer);
+        noCapture();
+    }
+
+    private void checkUnchangedPreview(ActivityScenario<MainActivity> app, MainActivity originalActivity,
+            SurfaceView originalSurface, int viewer) throws Exception {
+        app.onActivity(current -> {
+            assertSame("Display change must not recreate the Activity", originalActivity, current);
+            assertSame("Display change must not replace the renderer", originalSurface,
+                    current.getWindow().getDecorView().findViewWithTag("native_pocket_surface"));
+        });
+        movingSurface(app);
+        Rect bounds = surfaceSize(app);
+        assertEquals("Keep the 4:3 test feed's aspect ratio", 4.0 / 3.0, (double) bounds.width() / bounds.height(), .08);
+        var state = readState();
+        assertEquals("Exactly one established viewer after display change", 1, state.getInt("viewers"));
+        assertEquals("Display change must not replace the actual MediaMTX reader", viewer, state.getInt("viewerOrdinal"));
+    }
+
+    private static boolean landscape(ActivityScenario<MainActivity> app) {
+        var yes = new AtomicBoolean();
+        app.onActivity(activity -> yes.set(activity.getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_LANDSCAPE));
+        return yes.get();
+    }
+
+    private static boolean coversWindow(ActivityScenario<MainActivity> app) {
+        var yes = new AtomicBoolean();
+        app.onActivity(activity -> {
+            View root = activity.getWindow().getDecorView();
+            View stage = root.findViewWithTag("native_pocket_stage");
+            var bounds = new Rect();
+            yes.set(root.getWidth() > 0 && stage.getGlobalVisibleRect(bounds)
+                    && bounds.width() >= root.getWidth() * .94 && bounds.height() >= root.getHeight() * .94);
+        });
+        return yes.get();
+    }
+
+    private static Rect surfaceSize(ActivityScenario<MainActivity> app) {
+        var result = new Rect();
+        app.onActivity(activity -> {
+            SurfaceView surface = activity.getWindow().getDecorView().findViewWithTag("native_pocket_surface");
+            assertTrue(surface.getGlobalVisibleRect(result));
+        });
+        return result;
     }
 
     private void playing(ActivityScenario<MainActivity> app) throws Exception {
@@ -157,12 +250,17 @@ public final class PocketWatchTest {
     }
 
     private boolean state(boolean live, int viewers) throws Exception {
+        var result = readState();
+        return result.getBoolean("live") == live && result.getInt("viewers") == viewers;
+    }
+
+    private JSONObject readState() throws Exception {
         try (var reply = control.newCall(request("").build()).execute()) {
             assertEquals(200, reply.code());
             assertNotNull(reply.body());
             var result = new JSONObject(reply.body().string());
             assertEquals("No call or camera sessions while watching", 0, result.getInt("otherMedia"));
-            return result.getBoolean("live") == live && result.getInt("viewers") == viewers;
+            return result;
         }
     }
 
@@ -174,7 +272,7 @@ public final class PocketWatchTest {
             var image = Bitmap.createBitmap(96, 72, Bitmap.Config.ARGB_8888);
             var copied = new CompletableFuture<Integer>();
             app.onActivity(activity -> {
-                var surface = surface(activity.getWindow().getDecorView());
+                SurfaceView surface = activity.getWindow().getDecorView().findViewWithTag("native_pocket_surface");
                 if (surface == null || !surface.getGlobalVisibleRect(new Rect()) || !surface.getHolder().getSurface().isValid()) {
                     copied.complete(PixelCopy.ERROR_SOURCE_NO_DATA);
                     return;
@@ -200,17 +298,6 @@ public final class PocketWatchTest {
             Thread.sleep(320);
         } while (SystemClock.elapsedRealtime() < until);
         fail("Need multiple visible, changing Pocket frames on the SurfaceView, not just a ready label");
-    }
-
-    private static SurfaceView surface(View view) {
-        if (view instanceof SurfaceView result && view.isShown()) return result;
-        if (view instanceof ViewGroup group) {
-            for (int i = 0; i < group.getChildCount(); i++) {
-                var found = surface(group.getChildAt(i));
-                if (found != null) return found;
-            }
-        }
-        return null;
     }
 
     private static boolean status(ActivityScenario<MainActivity> app, String prefix) {

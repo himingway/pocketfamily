@@ -180,6 +180,15 @@ public final class ScreenOffVoiceTest {
                         eventually("The foreground Pocket preview must render a real decoded frame", 32,
                                 () -> taggedText(activity, "native_pocket_status", "正在播放 Pocket 4"));
                         requireRtpAfter(remote, get(remote.reader.inboundAudioBytes(), 3));
+                        if (!cameraEnabled && !delayedPeer) {
+                            assertTrue(button(activity, "全屏", true));
+                            assertTrue(button(activity, "退出全屏", false));
+                            requireRtpAfter(remote, get(remote.reader.inboundAudioBytes(), 3));
+                            assertTrue(callNotification(notifications));
+                            assertTrue(button(activity, "退出全屏", true));
+                            assertTrue(status(activity, "语音通话中"));
+                            requireRtpAfter(remote, get(remote.reader.inboundAudioBytes(), 3));
+                        }
                         assertTrue(button(activity, "关闭 Pocket 4", true));
                         requireRtpAfter(remote, get(remote.reader.inboundAudioBytes(), 3));
                         var audio = context.getSystemService(AudioManager.class);

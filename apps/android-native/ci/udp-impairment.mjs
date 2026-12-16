@@ -8,6 +8,8 @@ import { createServer } from "node:https";
 const [certificate, key, ...watchArgs] = process.argv.slice(2);
 const watchOnly = process.env.PF_TEST_PROFILE === "watch-only" && watchArgs.length > 0;
 let publisher = null;
+let lastViewer = null;
+let viewerOrdinal = 0;
 if (watchOnly) process.once("SIGTERM", () => {
   publisher?.kill();
   process.exit(0);
@@ -26,9 +28,18 @@ async function watchState() {
     return items;
   };
   const [paths, sessions] = await Promise.all([fetchItems("paths"), fetchItems("webrtcsessions")]);
+  const viewers = sessions.filter(s => s.path === "live/pocket4" && s.state === "read");
+  if (viewers.length === 1) {
+    const id = viewers[0].id;
+    if (typeof id !== "string" || !id) throw new Error("Missing fixture viewer identity");
+    if (id !== lastViewer) viewerOrdinal++;
+    lastViewer = id;
+  } else lastViewer = null;
   return {
+    // Only an ephemeral ordinal leaves the disposable fixture process.
+    viewerOrdinal: viewers.length === 1 ? viewerOrdinal : 0,
     live: paths.some(p => p.name === "live/pocket4" && p.ready && p.tracks?.[0] === "H264"),
-    viewers: sessions.filter(s => s.path === "live/pocket4" && s.state === "read").length,
+    viewers: viewers.length,
     otherMedia: sessions.filter(s => s.path !== "live/pocket4" || s.state !== "read").length,
   };
 }
