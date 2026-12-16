@@ -166,6 +166,9 @@ class MainActivity : Activity() {
         }
         configureWindow()
         setContentView(home.root)
+        // PhoneWindow only installs its decor when content is attached.
+        updateSystemBars()
+        home.root.requestApplyInsets()
     }
 
     private fun button(
@@ -188,13 +191,12 @@ class MainActivity : Activity() {
         window.statusBarColor = Color.TRANSPARENT
         @Suppress("DEPRECATION")
         window.navigationBarColor = Color.TRANSPARENT
-        updateSystemBars()
     }
 
     @Suppress("DEPRECATION")
     private fun updateSystemBars() {
         if (Build.VERSION.SDK_INT >= 30) {
-            window.insetsController?.let { controller ->
+            window.decorView.windowInsetsController?.let { controller ->
                 val light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                     WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
                 controller.setSystemBarsAppearance(if (home.expanded) 0 else light, light)
@@ -236,7 +238,7 @@ class MainActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && ::home.isInitialized && home.expanded) updateSystemBars()
+        if (hasFocus && ::home.isInitialized) updateSystemBars()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
