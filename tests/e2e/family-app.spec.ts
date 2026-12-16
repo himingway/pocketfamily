@@ -31,12 +31,14 @@ interface MockMediaMtxFullHandle {
  * RTCPeerConnection host page so genuine ICE + DTLS + SRTP H.264/Opus packets flow
  * end-to-end through the real PocketFamily Control Server & Vue 3 PWA.
  */
-async function startFullMockMediaMtx(peerHostPage: Page): Promise<MockMediaMtxFullHandle> {
+async function startFullMockMediaMtx(peerHostPage: Page, relayPhoneCameras = false): Promise<MockMediaMtxFullHandle> {
   // Navigate to localhost preview origin (from playwright webServer) for secure getUserMedia context
   await peerHostPage.goto("http://127.0.0.1:4173/");
-  await peerHostPage.evaluate(() => {
+  await peerHostPage.evaluate((relayCameras) => {
     const win = window as unknown as Record<string, unknown>;
     const peers = new Map<string, RTCPeerConnection>();
+    const cameraTracks = new Map<string, { sender: RTCPeerConnection; track: MediaStreamTrack }>();
+    win.__pfCameraReady = (path: string) => cameraTracks.get(path)?.track.readyState === "live";
     let cachedMedia: MediaStream | null = null;
 
     async function getFakeMedia(): Promise<MediaStream> {
@@ -53,12 +55,22 @@ async function startFullMockMediaMtx(peerHostPage: Page): Promise<MockMediaMtxFu
       secret: string,
       mode: "whip" | "whep",
       offerSdp: string,
+      path: string,
     ): Promise<string> => {
       const pc = new RTCPeerConnection({ iceServers: [] });
       peers.set(secret, pc);
 
+      const relay = relayCameras && path.startsWith("camera/");
+      if (relay && mode === "whip") {
+        pc.ontrack = ({ track }) => {
+          if (track.kind === "video") cameraTracks.set(path, { sender: pc, track });
+        };
+      }
       if (mode === "whep") {
-        const stream = await getFakeMedia();
+        const fromPublisher = cameraTracks.get(path);
+        const stream = relay && fromPublisher
+          ? new MediaStream([fromPublisher.track])
+          : await getFakeMedia();
         const wantsVideo = /\r?\nm=video\s/.test(offerSdp);
         const wantsAudio = /\r?\nm=audio\s/.test(offerSdp);
         for (const track of stream.getTracks()) {
@@ -108,11 +120,12 @@ async function startFullMockMediaMtx(peerHostPage: Page): Promise<MockMediaMtxFu
     win.__pfMtxDelete = (secret: string): boolean => {
       const pc = peers.get(secret);
       if (!pc) return false;
+      for (const [path, value] of cameraTracks) if (value.sender === pc) cameraTracks.delete(path);
       pc.close();
       peers.delete(secret);
       return true;
     };
-  });
+  }, relayPhoneCameras);
 
   const stats: MockMediaMtxFullStats = {
     whipPostPaths: [],
@@ -229,7 +242,7 @@ async function startFullMockMediaMtx(peerHostPage: Page): Promise<MockMediaMtxFu
     const mode = epMatch[2] as "whip" | "whep";
 
     // Require MediaMTX internal Basic Auth (injected ONLY by Control Server proxy!)
-    const upstreamUser = streamPath === "camera/home" ? (mode === "whep" ? "ci_camera_reader" : "ci_camera_publisher") : "mtx_user";
+    const upstreamUser = streamPath.startsWith("camera/") ? (mode === "whep" ? "ci_camera_reader" : "ci_camera_publisher") : "mtx_user";
     const expectedBasic = `Basic ${Buffer.from(`${upstreamUser}:${MOCK_MTX_PASS}`).toString("base64")}`;
     if (req.headers.authorization !== expectedBasic) {
       res.writeHead(401, { "WWW-Authenticate": 'Basic realm="mediamtx"' });
@@ -247,7 +260,17 @@ async function startFullMockMediaMtx(peerHostPage: Page): Promise<MockMediaMtxFu
     }
 
     if (method === "POST") {
-      if (streamPath === "camera/home" && mode === "whep" && stats.cameraStartsBeforeReady < 1) {
+      if (relayPhoneCameras && mode === "whep" && streamPath.startsWith("camera/") &&
+          !(await peerHostPage.evaluate(
+            (p) => (window as unknown as { __pfCameraReady: (p: string) => boolean }).__pfCameraReady(p),
+            streamPath,
+          ))) {
+        stats.cameraStartsBeforeReady += 1;
+        res.writeHead(404, { "Content-Type": "text/plain" });
+        res.end("no phone publisher yet");
+        return;
+      }
+      if (!relayPhoneCameras && streamPath === "camera/home" && mode === "whep" && stats.cameraStartsBeforeReady < 1) {
         stats.cameraStartsBeforeReady += 1;
         res.writeHead(404, { "Content-Type": "text/plain" });
         res.end("no stream is available on path 'camera/home'");
@@ -269,13 +292,13 @@ async function startFullMockMediaMtx(peerHostPage: Page): Promise<MockMediaMtxFu
       }
 
       const answerSdp = await peerHostPage.evaluate(
-        ({ s, m, o }) =>
+        ({ s, m, o, p }) =>
           (
             window as unknown as {
-              __pfMtxCreate: (secret: string, mode: "whip" | "whep", offer: string) => Promise<string>;
+              __pfMtxCreate: (secret: string, mode: "whip" | "whep", offer: string, path: string) => Promise<string>;
             }
-          ).__pfMtxCreate(s, m, o),
-        { s: secret, m: mode, o: offerSdp },
+          ).__pfMtxCreate(s, m, o, p),
+        { s: secret, m: mode, o: offerSdp, p: streamPath },
       );
 
       res.writeHead(201, {
@@ -316,6 +339,7 @@ async function startFullMockMediaMtx(peerHostPage: Page): Promise<MockMediaMtxFu
 
 async function startRealControlServer(
   mtx: MockMediaMtxFullHandle,
+  bilateralCamera = false,
 ): Promise<{ pfApp: PocketFamilyApp; baseUrl: string }> {
   const config: ServerConfig = {
     host: "127.0.0.1",
@@ -334,6 +358,10 @@ async function startRealControlServer(
       homePublish: { user: "mtx_user", pass: MOCK_MTX_PASS },
       homeRead: { user: "mtx_user", pass: MOCK_MTX_PASS },
       pocket4Read: { user: "mtx_user", pass: MOCK_MTX_PASS },
+      dadCamera: bilateralCamera ? {
+        publish: { user: "ci_camera_publisher", pass: MOCK_MTX_PASS },
+        read: { user: "ci_camera_reader", pass: MOCK_MTX_PASS },
+      } : undefined,
       homeCamera: {
         publish: { user: "ci_camera_publisher", pass: MOCK_MTX_PASS },
         read: { user: "ci_camera_reader", pass: MOCK_MTX_PASS },
@@ -531,7 +559,7 @@ test.describe("PocketFamily Full-Stack Real Chromium E2E (apps/web + apps/server
       await homePage.evaluate(() =>
         (window as unknown as { __rejectCamera: () => void }).__rejectCamera(),
       );
-      await expect(homePage.getByTestId("call-camera-btn")).toContainText(/开(?:视频|镜头)/);
+      await expect(homePage.getByTestId("call-camera-btn")).toContainText(/开(?:视频|(?:网页)?镜头)/);
       expect(pfApp.callManager.currentCall?.media.homeVideoEnabled).toBe(false);
       expect(mtx.stats.deletedPaths.filter((p) => p.startsWith("call/")).length).toBe(beforeCamera);
 
@@ -706,6 +734,107 @@ test.describe("PocketFamily Full-Stack Real Chromium E2E (apps/web + apps/server
       await pfApp.app.close();
       await mtx.close();
       await hostCtx.close();
+    }
+  });
+
+  test("Bilateral phone cameras relay both real streams without replacing voice or capturing a second mic", async ({ browser }) => {
+    test.setTimeout(70_000);
+    const host = await browser.newContext();
+    const mtx = await startFullMockMediaMtx(await host.newPage(), true);
+    const { pfApp, baseUrl } = await startRealControlServer(mtx, true);
+    const viewport = { width: 390, height: 844 };
+    const [dadCtx, homeCtx] = await Promise.all([browser.newContext({ viewport }), browser.newContext({ viewport })]);
+    type Samples = { micRequests: number; cameraRequests: number; liveCameras: number; audioPackets: number };
+    async function samples(page: Page): Promise<Samples> {
+      return page.evaluate(async () => (window as unknown as {
+        __cameraSamples: () => Promise<Samples>;
+      }).__cameraSamples());
+    }
+    const frames = (page: Page) => page.getByTestId("peer-phone-video").evaluate(
+      (video: HTMLVideoElement) => video.videoWidth > 0 && video.currentTime > 0 &&
+        video.getVideoPlaybackQuality().totalVideoFrames >= 6,
+    );
+    try {
+      const [dad, home] = await Promise.all([dadCtx.newPage(), homeCtx.newPage()]);
+      for (const page of [dad, home]) {
+        await page.addInitScript(() => {
+          let micRequests = 0;
+          let cameraRequests = 0;
+          const local: MediaStreamTrack[] = [];
+          const pcs: RTCPeerConnection[] = [];
+          const get = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+          navigator.mediaDevices.getUserMedia = async (input) => {
+            if (input?.audio) micRequests += 1;
+            if (input?.video) cameraRequests += 1;
+            const stream = await get(input);
+            local.push(...stream.getVideoTracks());
+            return stream;
+          };
+          const Original = window.RTCPeerConnection;
+          window.RTCPeerConnection = class extends Original {
+            constructor(config?: RTCConfiguration) {
+              super(config);
+              pcs.push(this);
+            }
+          };
+          (window as unknown as { __cameraSamples: () => Promise<Samples> }).__cameraSamples = async () => {
+            let audioPackets = 0;
+            for (const pc of pcs) {
+              if (pc.connectionState !== "connected") continue;
+              (await pc.getStats()).forEach(stat => {
+                if (stat.type === "inbound-rtp" && stat.kind === "audio") audioPackets += stat.packetsReceived ?? 0;
+              });
+            }
+            return { micRequests, cameraRequests, liveCameras: local.filter(track => track.readyState === "live").length, audioPackets };
+          };
+        });
+      }
+      const [dadCode, homeCode] = await Promise.all([createInviteCode(baseUrl, "dad"), createInviteCode(baseUrl, "home")]);
+      await Promise.all([pairInBrowser(dad, baseUrl, dadCode, "Dad"), pairInBrowser(home, baseUrl, homeCode, "Home")]);
+      await expect(dad.locator("header")).toContainText("家里在线", { timeout: 8_000 });
+      await dad.getByTestId("call-voice-btn").click();
+      await home.getByTestId("accept-call-btn").click({ timeout: 10_000 });
+      for (const page of [dad, home]) {
+        await expect.poll(async () => (await samples(page)).audioPackets, { timeout: 12_000 }).toBeGreaterThan(6);
+        expect(await samples(page)).toMatchObject({ micRequests: 1, cameraRequests: 0, liveCameras: 0 });
+      }
+      const id = pfApp.callManager.currentCall?.id;
+      expect(id).toBeTruthy();
+      const voicePosts = mtx.stats.whipPostPaths.filter(p => p.startsWith("call/")).length;
+      const voiceReaders = mtx.stats.whepPostPaths.filter(p => p.startsWith("call/")).length;
+      const voiceDeletes = mtx.stats.deletedPaths.filter(p => p.startsWith("call/")).length;
+
+      // First phone can view the other only if it independently opts in.
+      await dad.getByTestId("phone-video-toggle").click();
+      await expect.poll(() => mtx.stats.cameraStartsBeforeReady, { timeout: 8_000 }).toBeGreaterThan(0);
+      await expect.poll(async () => (await samples(dad)).liveCameras).toBe(1);
+      expect(await samples(home)).toMatchObject({ micRequests: 1, cameraRequests: 0, liveCameras: 0 });
+      await expect(dad.getByTestId("call-camera-btn")).toBeDisabled();
+      await home.getByTestId("phone-video-toggle").click();
+      await expect.poll(() => frames(dad), { timeout: 22_000 }).toBe(true);
+      await expect.poll(() => frames(home), { timeout: 22_000 }).toBe(true);
+      expect(mtx.stats.whipPostPaths).toEqual(expect.arrayContaining(["camera/dad", "camera/home"]));
+
+      // Turning off dad's camera/view detaches only those video legs. Voice stays live.
+      const [beforeDad, beforeHome] = await Promise.all([samples(dad), samples(home)]);
+      await dad.getByTestId("phone-video-toggle").click();
+      await expect.poll(async () => (await samples(dad)).liveCameras).toBe(0);
+      await expect.poll(() => mtx.stats.deletedPaths, { timeout: 8_000 }).toEqual(expect.arrayContaining(["camera/dad", "camera/home"]));
+      await expect.poll(async () => (await samples(dad)).audioPackets).toBeGreaterThan(beforeDad.audioPackets);
+      await expect.poll(async () => (await samples(home)).audioPackets).toBeGreaterThan(beforeHome.audioPackets);
+      expect(await samples(dad)).toMatchObject({ micRequests: 1, cameraRequests: 1, liveCameras: 0 });
+      expect(await samples(home)).toMatchObject({ micRequests: 1, cameraRequests: 1, liveCameras: 1 });
+      expect(mtx.stats.whipPostPaths.filter(p => p.startsWith("call/")).length).toBe(voicePosts);
+      expect(mtx.stats.whepPostPaths.filter(p => p.startsWith("call/")).length).toBe(voiceReaders);
+      expect(mtx.stats.deletedPaths.filter(p => p.startsWith("call/")).length).toBe(voiceDeletes);
+      expect(pfApp.callManager.currentCall?.id).toBe(id);
+      await home.getByTestId("call-hangup-btn").click();
+      await expect.poll(async () => (await samples(home)).liveCameras).toBe(0);
+    } finally {
+      await Promise.allSettled([dadCtx.close(), homeCtx.close()]);
+      await pfApp.app.close();
+      await mtx.close();
+      await host.close();
     }
   });
 

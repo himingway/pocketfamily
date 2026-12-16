@@ -41,6 +41,29 @@ public class RtcHttpTransportTest {
                 }, clock);
     }
 
+    @Test public void disabledCameraConfigurationIsNotConfusedWithAnUnpublishedPath() {
+        for (boolean configured : List.of(false, true)) {
+            var peer = new Peer();
+            var calls = new ArrayList<String>();
+            var camera = transport(peer, (method, uri, headers, body) -> {
+                calls.add(method);
+                assertEquals("/api/rtc/whep/camera/home", uri.getPath());
+                assertEquals("call-a", headers.get(RtcWire.CAMERA_CALL_ID));
+                if (configured && method.equals("OPTIONS"))
+                    return CompletableFuture.completedFuture(reply(204, null, null, null));
+                return CompletableFuture.completedFuture(new RtcHttpTransport.Reply(
+                        404, "application/json", null, null, null, null, !configured));
+            });
+            var opening = camera.open("call-a", CallMediaController.Leg.WHEP_CAMERA, false);
+            var error = (RtcHttpTransport.Failure) assertThrows(CompletionException.class,
+                    () -> opening.ready.toCompletableFuture().join()).getCause();
+            assertEquals(404, error.status);
+            assertEquals(!configured, error.cameraNotConfigured);
+            assertEquals(configured ? "post" : "options", error.phase);
+            assertEquals(configured ? List.of("OPTIONS", "POST") : List.of("OPTIONS"), calls);
+        }
+    }
+
     @Test public void serialPatchesRequireAnswerAndUseLatestTag() {
         Peer peer = new Peer();
         List<String> trace = new ArrayList<>();

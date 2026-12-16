@@ -367,7 +367,7 @@ onBeforeUnmount(() => {
         v-show="!(isPocket4Primary && controlsHidden)"
         class="absolute bottom-0 inset-x-0 px-4 pb-5 safe-bottom z-20 bg-gradient-to-t from-black/80 via-black/40 to-transparent pt-10"
       >
-        <PeerPhoneCamera v-if="!(isPocket4Primary && controlsHidden)" />
+        <PeerPhoneCamera />
         <div class="max-w-md mx-auto flex items-center justify-around gap-2 px-3 py-3 rounded-3xl bg-white/10 backdrop-blur-xl border border-white/15">
           <!-- Mute -->
           <button
@@ -385,11 +385,13 @@ onBeforeUnmount(() => {
             <span class="text-[11px] text-neutral-200">{{ store.audioMuted ? "已静音" : "麦克风" }}</span>
           </button>
 
-          <!-- Camera Toggle / Upgrade Voice -> Video -->
+          <!-- Legacy browser-to-browser camera: the separate control above also works with Android. -->
           <button
             type="button"
             data-testid="call-camera-btn"
-            class="flex flex-col items-center gap-1 min-w-12"
+            title="旧版网页镜头；与安卓互看时请使用开启视频"
+            :disabled="store.phoneCameraBusy"
+            class="flex flex-col items-center gap-1 min-w-12 disabled:opacity-45"
             @click="handleCameraButton()"
           >
             <span
@@ -399,7 +401,7 @@ onBeforeUnmount(() => {
               {{ store.cameraEnabled ? "📹" : "📷" }}
             </span>
             <span class="text-[11px] text-neutral-200">
-              {{ store.cameraEnabled ? "关镜头" : "开镜头" }}
+              {{ store.cameraEnabled ? "关镜头" : "开网页镜头" }}
             </span>
           </button>
 

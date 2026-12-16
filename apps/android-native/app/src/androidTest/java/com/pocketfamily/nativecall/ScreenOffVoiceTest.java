@@ -85,7 +85,8 @@ public final class ScreenOffVoiceTest {
             ui.grantRuntimePermission(pkg, Manifest.permission.RECORD_AUDIO);
             ui.grantRuntimePermission(pkg, Manifest.permission.POST_NOTIFICATIONS);
         }
-        if (!handoff) ui.grantRuntimePermission(pkg, Manifest.permission.CAMERA);
+        // The bilateral fixture must prove viewing alone doesn't grant or request camera.
+        if (!handoff && !cameraEnabled) ui.grantRuntimePermission(pkg, Manifest.permission.CAMERA);
 
         var vault = new PairingVault(context);
         assertNull("The disposable fixture must start unpaired", vault.load());
@@ -106,6 +107,7 @@ public final class ScreenOffVoiceTest {
         var factory = NativeAudioPeer.createFactory(context);
         var remote = new Member(dad, actor, tls, factory);
         CallMediaController.Session publish = null, read = null, cameraViewer = null;
+        SyntheticPhoneVideo remoteCamera = null;
         var cameraDecoder = cameraEnabled ? PeerConnectionFactory.builder()
                 .setVideoDecoderFactory(new DefaultVideoDecoderFactory(null)).createPeerConnectionFactory() : null;
         try (var gate = delayedPeer ? new AppSignalGate() : null) {
@@ -171,9 +173,9 @@ public final class ScreenOffVoiceTest {
                         requireRtpAfter(remote, 0);
                         if (!cameraEnabled) {
                             // Keep the unsupported-server case separate from the enabled fixture.
-                            assertTrue(button(activity, "开启手机摄像头", true));
+                            assertTrue(button(activity, "开启视频", true));
                             eventually("Unconfigured camera must not interrupt voice", 10,
-                                    () -> taggedText(activity, "native_camera_status", "服务器尚未开启手机摄像头回传"));
+                                    () -> taggedText(activity, "native_camera_status", "服务器尚未开启本机摄像头"));
                         }
                         requireRtpAfter(remote, get(remote.reader.inboundAudioBytes(), 3));
                         assertTrue(button(activity, "观看 Pocket 4", true));
@@ -199,8 +201,22 @@ public final class ScreenOffVoiceTest {
                                 () -> RouteDialogProbe.choose(activity, "系统自动"));
 
                         if (cameraEnabled) {
+                            // The independently paired opposite role sends real synthetic video RTP
+                            // through the authenticated production WHIP proxy, using no Camera2.
+                            remoteCamera = new SyntheticPhoneVideo(endpoint, dad, tls);
+                            remoteCamera.start(id);
+                            assertEquals(PackageManager.PERMISSION_DENIED,
+                                    context.checkSelfPermission(Manifest.permission.CAMERA));
                             assertEquals(0L, serverUplink(cameraControl, cameraUplink));
-                            assertTrue(button(activity, "开启手机摄像头", true));
+                            assertTrue(button(activity, "只看对方", true));
+                            eventually("Real phone-camera frames must render in the native app",
+                                    40, () -> taggedText(activity, "native_peer_camera_status", "正在播放对方手机画面"));
+                            assertEquals(PackageManager.PERMISSION_DENIED,
+                                    context.checkSelfPermission(Manifest.permission.CAMERA));
+                            assertEquals(0L, serverUplink(cameraControl, cameraUplink));
+                            requireRtpAfter(remote, get(remote.reader.inboundAudioBytes(), 3));
+                            ui.grantRuntimePermission(pkg, Manifest.permission.CAMERA);
+                            assertTrue(button(activity, "开启视频", true));
                             eventually("Virtual Camera2 must emit its first frame and connect", 45,
                                     () -> taggedText(activity, "native_camera_status", "正在发送手机画面"));
                             var frames = new AtomicInteger();
@@ -287,6 +303,7 @@ public final class ScreenOffVoiceTest {
             shell(instrumentation, "input keyevent KEYCODE_WAKEUP");
             shell(instrumentation, "wm dismiss-keyguard");
             if (cameraViewer != null) cameraViewer.close();
+            if (remoteCamera != null) remoteCamera.close();
             if (read != null) read.close();
             if (publish != null) publish.close();
             remote.socket.close();

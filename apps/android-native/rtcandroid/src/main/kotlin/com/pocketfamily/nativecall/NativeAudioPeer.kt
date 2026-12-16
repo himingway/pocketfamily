@@ -89,7 +89,7 @@ class NativeAudioPeer private constructor(
                 videoSink != null -> {
                     val transceiver = peer.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, recvOnly)
                     incoming = transceiver?.receiver?.track() as? VideoTrack
-                        ?: throw IllegalStateException("Could not add Pocket video receiver")
+                        ?: throw IllegalStateException("Could not add video receiver")
                     incoming.addSink(videoSink)
                 }
                 localVideo != null -> {

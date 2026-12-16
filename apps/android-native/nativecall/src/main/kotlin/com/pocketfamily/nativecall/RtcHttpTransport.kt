@@ -32,13 +32,14 @@ class RtcHttpTransport(
         fun create(leg: CallMediaController.Leg, links: List<String>, muted: Boolean): Peer
     }
 
-    class Reply(
+    class Reply @JvmOverloads constructor(
         @JvmField val status: Int,
         @JvmField val type: String?,
         @JvmField val location: String?,
         @JvmField val etag: String?,
         links: List<String>?,
         @JvmField val body: String?,
+        @JvmField val cameraNotConfigured: Boolean = false,
     ) {
         @JvmField val links: List<String> =
             if (links == null) emptyList() else Collections.unmodifiableList(ArrayList(links))
@@ -46,7 +47,8 @@ class RtcHttpTransport(
 
     class Failure @JvmOverloads constructor(
         @JvmField val status: Int,
-        phase: String = "signaling",
+        @JvmField val phase: String = "signaling",
+        @JvmField val cameraNotConfigured: Boolean = false,
     ) : RuntimeException("RTC $phase failed ($status)")
 
     override fun open(callId: String, leg: CallMediaController.Leg, muted: Boolean): CallMediaController.Opening {
@@ -54,7 +56,7 @@ class RtcHttpTransport(
         val endpoint = wire.endpoint(role, leg)
         val openHeaders = RtcWire.openHeaders(leg, callId)
         val ready = send("OPTIONS", endpoint, openHeaders, null).thenCompose { reply ->
-            if (reply.status !in 200..299) throw Failure(reply.status)
+            if (reply.status !in 200..299) throw Failure(reply.status, "options", reply.cameraNotConfigured)
             handle.offer(reply.links)
         }.thenCompose { offer ->
             synchronized(handle) {
@@ -142,7 +144,7 @@ class RtcHttpTransport(
         @Synchronized
         @JvmSynthetic
         internal fun created(reply: Reply): CompletionStage<Void> {
-            if (reply.status != 201) throw Failure(reply.status)
+            if (reply.status != 201) throw Failure(reply.status, "post", reply.cameraNotConfigured)
             val url = wire.sessionLocation(reply.location)
             if (closed) {
                 delete(url)

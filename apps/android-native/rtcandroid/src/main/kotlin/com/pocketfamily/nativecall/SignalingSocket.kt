@@ -302,7 +302,7 @@ class SignalingSocket @JvmOverloads constructor(
             }
             require(callId != null && idPattern.matches(callId)) { "Invalid call ID" }
             data.put("callId", callId)
-            if (command == Command.SET_MUTED) data.put("audioMuted", muted).put("videoEnabled", false)
+            if (command == Command.SET_MUTED) data.put("audioMuted", muted)
             return data
         }
     }

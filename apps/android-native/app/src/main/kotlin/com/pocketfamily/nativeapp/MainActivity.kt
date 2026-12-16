@@ -55,6 +55,7 @@ class MainActivity : Activity() {
     private var cameraCallId: String? = null
     private var cameraPermissionPending = false
     private lateinit var cameraButton: Button
+    private lateinit var peerCamera: PeerPhoneCameraPanel
     private var routePicker: AlertDialog? = null
     private lateinit var cameraStatus: TextView
 
@@ -128,11 +129,12 @@ class MainActivity : Activity() {
         val previewHeight = (220 * resources.displayMetrics.density).toInt()
         actions.addView(pocketSurface, LinearLayout.LayoutParams(-1, previewHeight))
         preview = PocketPreviewPanel(pocketSurface, pocketStatus, pocket)
-        cameraButton = button(actions, "开启手机摄像头", ::toggleCamera).apply { visibility = View.GONE }
+        cameraButton = button(actions, "开启视频", ::toggleCamera).apply { visibility = View.GONE }
         cameraStatus = TextView(this).apply {
             tag = "native_camera_status"
             visibility = View.GONE
         }.also(actions::addView)
+        peerCamera = PeerPhoneCameraPanel(this, observer).also { actions.addView(it.view) }
         forget = button(actions, "清除此机配对", ::confirmForget)
         setup.visibility = View.GONE
         accounts.visibility = View.GONE
@@ -233,10 +235,11 @@ class MainActivity : Activity() {
         }
         cameraCallId = currentCall
         cameraGate.update(currentCall, visible)
+        peerCamera.bind(if (visible) session else null, if (visible) currentCall else null)
         val showCamera = visible && currentCall != null
         cameraButton.visibility = if (showCamera) View.VISIBLE else View.GONE
         cameraStatus.visibility = if (showCamera && cameraStatus.text.isNotEmpty()) View.VISIBLE else View.GONE
-        cameraButton.text = if (cameraStream == null) "开启手机摄像头" else "关闭手机摄像头"
+        cameraButton.text = if (cameraStream == null) "开启视频" else "关闭视频"
         cameraButton.isEnabled = !cameraPermissionPending
     }
 
@@ -250,11 +253,13 @@ class MainActivity : Activity() {
         if (cameraStream != null) {
             cameraTicket = null
             cameraGate.stop()
+            peerCamera.stop()
             cameraText("")
             return
         }
         if (permissionWork != null) return
         cameraTicket = cameraGate.request() ?: return
+        peerCamera.start()
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             cameraPermissionPending = true
             cameraButton.isEnabled = false
@@ -272,7 +277,7 @@ class MainActivity : Activity() {
             return
         }
         if (!cameraGate.permissionResult(ticket, granted) || !cameraGate.begin(ticket)) {
-            cameraText(if (granted) "" else "未取得摄像头权限，语音不受影响。")
+            cameraText(if (granted) "" else "未取得摄像头权限，仍可看对方，语音不受影响。")
             return
         }
         val started = owner.openCamera(observer, cameraCallId)
@@ -300,9 +305,12 @@ class MainActivity : Activity() {
                 }
                 cameraGate.failed(ticket)
                 val cause = if (error is CompletionException) error.cause else error
-                val unconfigured = cause is RtcHttpTransport.Failure && cause.status == 404
-                cameraText(if (unconfigured) "服务器尚未开启手机摄像头回传；语音不受影响。"
-                    else "未能开启摄像头；语音不受影响。")
+                val failure = cause as? RtcHttpTransport.Failure
+                cameraText(when {
+                    failure?.cameraNotConfigured == true -> "服务器尚未开启本机摄像头，语音仍可使用。"
+                    failure?.status == 404 -> "服务器没有提供可用的本机摄像头接口，请检查版本或视频配置。"
+                    else -> "未能开启本机摄像头，语音仍可使用。"
+                })
             }
         }
         started.stopped().whenComplete { _, _ ->

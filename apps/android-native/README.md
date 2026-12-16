@@ -9,3 +9,32 @@ Run the JVM tests and build an unsigned-for-release debug target with JDK 17 and
 ```
 
 The CI workflow uses isolated localhost services and an Android API 35 emulator to cover baseline voice, network handoff, HEVC, Camera2, browser camera playback, delayed voice startup and watch-only playback. It is not a physical-device acceptance run or a production deployment. The `fixture` variant, test certificate and synthetic credentials are for tests only.
+
+## Phone video during a voice call
+
+Call and answer using **Voice** first. On either phone use **开启视频** to share
+that phone's camera and view the other's; the other person also chooses
+**开启视频** to send their own picture. **只看对方** doesn't request camera
+permission or turn on the other phone's camera. Video is foreground-only:
+turning it off, leaving the screen, changing calls or hanging up stops the
+camera/viewer. Call audio and Pocket 4 use separate sessions and aren't restarted
+when video is switched, fails or is unavailable.
+
+Both directions require a PocketFamily server that serves the separate
+`/api/rtc/{whip,whep}/camera/{dad,home}` routes and valid video-only MediaMTX
+paths `camera/dad` and `camera/home`. Set all four variables for each role:
+`MTX_CAMERA_{DAD|HOME}_PUBLISH_USER`, `MTX_CAMERA_{DAD|HOME}_PUBLISH_PASS`,
+`MTX_CAMERA_{DAD|HOME}_READ_USER`, and `MTX_CAMERA_{DAD|HOME}_READ_PASS`.
+Use distinct least-privilege MediaMTX accounts granting only publish or read
+on the corresponding camera path, not the admin account or the voice path.
+An unconfigured route does not enable a camera; older servers still carry voice
+and Pocket video. A browser peer needs the updated web client to **send** via
+these paths. The older web-only “Video Call” preset is not a native Android
+incoming-video mode; use the voice-call entry point above.
+
+The isolated camera fixture checks an authenticated synthetic opposite role's
+WHEP video rendering in the app before granting Android camera permission, then
+checks frames from the virtual Camera2 at the opposite receiver in the same
+call. Chromium coverage relays both real synthetic video tracks through the
+mock MediaMTX while checking continued voice RTP. Neither fixture establishes
+hardware camera, iPhone Safari, lock-screen video or field network compatibility.
