@@ -3,7 +3,9 @@
 This workflow only publishes a container image. It does not deploy or restart
 PocketFamily, create a GitHub Release, update `latest`, or publish to GHCR.
 The public GitHub workflow never uploads an image artifact or Docker build
-record. It has no automatic push, PR, or tag trigger.
+record. It has no automatic push, PR, or tag trigger. The separate
+[public Docker smoke workflow](PUBLIC_VALIDATION.md) builds affected `main`
+commits automatically without credentials, retaining artifacts, or publishing.
 
 ## Configure the boundary before enabling publication
 

@@ -1,15 +1,15 @@
 name: Verify public test snapshot
 
-# The snapshot does not start a runner on upload, accepts no inputs, and never
-# runs a forked PR automatically. Dispatch from main after reviewing the source.
+# Pull requests use ordinary, credential-free PR CI. Private publication is separate.
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: public-pocketfamily-ci-${{ github.ref }}
+  group: public-pocketfamily-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 defaults:
@@ -17,14 +17,38 @@ defaults:
     shell: bash
 
 jobs:
+  route:
+    name: Determine affected public tests
+    if: github.repository_id == '1498934142' && ((github.event_name == 'pull_request' && github.base_ref == 'main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      web: ${{ steps.diff.outputs.web }}
+      android: ${{ steps.diff.outputs.android }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Classify the full merge diff without displaying paths
+        id: diff
+        run: python3 -B .github/scripts/route-public-ci.py
+
   web:
     name: Web typecheck, unit, build and Chromium
-    if: github.ref == 'refs/heads/main'
+    needs: route
+    if: needs.route.outputs.web == 'true'
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
@@ -47,7 +71,10 @@ jobs:
 
   android:
     name: Android emulator (${{ matrix.fixture }})
-    if: github.ref == 'refs/heads/main'
+    needs: route
+    if: needs.route.outputs.android == 'true'
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
@@ -60,6 +87,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
         with:
@@ -144,3 +172,35 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -no-snapshot -no-boot-anim -gpu swiftshader_indirect -camera-front emulated -camera-back none
           script: bash .github/scripts/public-ci.sh native-stack bash apps/android-native/ci/run-real-stack.sh
+
+  verify:
+    name: Public PR or manual verification
+    needs: [route, web, android]
+    if: always() && github.repository_id == '1498934142' && ((github.event_name == 'pull_request' && github.base_ref == 'main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require a trustworthy plan and all selected jobs
+        env:
+          ROUTE: ${{ needs.route.result }}
+          WANT_WEB: ${{ needs.route.outputs.web }}
+          WEB: ${{ needs.web.result }}
+          WANT_ANDROID: ${{ needs.route.outputs.android }}
+          ANDROID: ${{ needs.android.result }}
+        run: |
+          if [[ "$ROUTE" != success ]]; then
+            echo '::error::CI routing failed, was skipped unexpectedly, or was cancelled.'
+            exit 1
+          fi
+          check() {
+            case "$2:$3" in
+              true:success) printf '%s: passed.\n' "$1" ;;
+              false:skipped) printf '%s: not affected.\n' "$1" ;;
+              *) printf '::error::%s did not complete as planned.\n' "$1"; return 1 ;;
+            esac
+          }
+          check Web "$WANT_WEB" "$WEB"
+          check Android "$WANT_ANDROID" "$ANDROID"
+          if [[ "$WANT_WEB:$WANT_ANDROID" == false:false ]]; then
+            echo 'No affected Web or Android suite; this is not a test pass.'
+          fi

@@ -1,0 +1,59 @@
+name: Public Docker smoke on main
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: public-docker-main
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  route:
+    name: Determine Docker build impact
+    if: github.repository_id == '1498934142' && github.ref == 'refs/heads/main' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      docker: ${{ steps.diff.outputs.docker }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify the full main update
+        id: diff
+        env:
+          CI_PREVIOUS_SHA: ${{ github.event.before }}
+        run: python3 -B .github/scripts/route-public-ci.py
+
+  build:
+    name: Build and smoke test the image without publishing
+    needs: route
+    if: github.repository_id == '1498934142' && github.ref == 'refs/heads/main' && needs.route.outputs.docker == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install isolated image inspection tools
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install --no-install-recommends -y jq skopeo
+      - name: Build and run synthetic Linux amd64 and arm64 smoke tests
+        env:
+          RETAIN_CANDIDATE: 'false'
+        run: bash .github/scripts/acr-build.sh
