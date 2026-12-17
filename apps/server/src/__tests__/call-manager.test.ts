@@ -70,6 +70,36 @@ describe("CallManager authoritative state machine", () => {
     expect(endedCalls).toEqual([`${call.id}:hangup`]);
   });
 
+  it("retries transient unknown media status and caps consecutive unknown results", async () => {
+    const probe = vi.fn<() => Promise<boolean | null>>()
+      .mockRejectedValueOnce(new Error("control API temporarily unavailable"))
+      .mockResolvedValueOnce(true)
+      .mockResolvedValue(null);
+    const ended = vi.fn();
+    const mgr = new CallManager(
+      { ringTimeoutMs: 45_000, peerDisconnectGraceMs: 5_000, bothPeersDisconnectGraceMs: 20_000 },
+      { onCallStateChanged: () => {}, onCallEnded: ended, isMediaPlaneAlive: probe },
+    );
+    const call = mgr.initiate("dad", "voice");
+    mgr.accept("home", call.id);
+    mgr.handlePeerDisconnected("dad");
+    mgr.handlePeerDisconnected("home");
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(mgr.currentCall?.id).toBe(call.id);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(mgr.currentCall?.id).toBe(call.id);
+    await vi.advanceTimersByTimeAsync(39_999);
+    expect(probe).toHaveBeenCalledTimes(4);
+    expect(mgr.currentCall?.id).toBe(call.id);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(probe).toHaveBeenCalledTimes(5);
+    expect(mgr.currentCall).toBeNull();
+    expect(ended).toHaveBeenCalledTimes(1);
+  });
+
   it("triggers missed call on ring timeout and keeps active call alive across single-peer iOS lock-screen WS disconnect while expiring orphan both-peer disconnect", () => {
     const missed: string[] = [];
     const reasons: string[] = [];

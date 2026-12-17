@@ -18,19 +18,14 @@ import android.os.Looper
 import com.pocketfamily.nativecall.AuthSession
 import com.pocketfamily.nativecall.DevicePairing
 import com.pocketfamily.nativecall.NativeCameraPublisher
-import com.pocketfamily.nativecall.PairingHttpGateway
-import com.pocketfamily.nativecall.PairingVault
+import com.pocketfamily.nativecall.PairingRepository
 import com.pocketfamily.nativecall.PeerPhoneCameraStream
 import com.pocketfamily.nativecall.PocketVideoStream
-import com.pocketfamily.nativecall.RefreshHttpGateway
 import com.pocketfamily.nativecall.VoiceCallSession
-import com.pocketfamily.nativecall.VoiceEndJournal
-import java.io.IOException
 import java.net.URI
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import org.webrtc.VideoSink
 
@@ -123,7 +118,10 @@ class VoiceCallService : Service() {
         fun begin(accept: Boolean, expectedCallId: String? = null) {
             if (accept == (expectedCallId != null)) requestCall(expectedCallId)
         }
-        fun hangup() = endCall()
+        @JvmOverloads
+        fun hangup(expectedCallId: String? = null) {
+            if (expectedCallId == null || incomingCallId == expectedCallId) endCall(expectedCallId)
+        }
 
         fun receivedAudioBytes(): CompletionStage<Long> =
             if (observer == null) CompletableFuture.completedFuture(0L)
@@ -145,13 +143,11 @@ class VoiceCallService : Service() {
     private val binder = LocalBinder()
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadScheduledExecutor()
-    private val pairingGateway = PairingHttpGateway()
-    private val credentialGuard = Any()
-    private var credentialEpoch = 0L
-    private lateinit var vault: PairingVault
-    private var profile: DevicePairing? = null
-    private var auth: AuthSession? = null
-    private var binding: AuthSession.Binding? = null
+    private lateinit var pairings: PairingRepository
+    private var ownerEpoch = 0L
+    private var credentials: PairingRepository.Credentials? = null
+    private val profile: DevicePairing? get() = credentials?.device
+    private val binding: AuthSession.Binding? get() = credentials?.binding
     private var voice: VoiceCallSession? = null
     private var pocket: PocketVideoStream? = null
     private var camera: NativeCameraPublisher? = null
@@ -178,7 +174,7 @@ class VoiceCallService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        vault = PairingVault(this)
+        pairings = PairingRepository.process(this)
         audio = getSystemService(AudioManager::class.java)
         routes = CallAudioRoute(audio, mainExecutor, ::publish)
         val manager = getSystemService(NotificationManager::class.java)
@@ -188,16 +184,12 @@ class VoiceCallService : Service() {
             }
             manager.createNotificationChannel(channel)
         }
-        work {
-            var bad = false
-            val saved = try { vault.load() } catch (_: IOException) {
-                bad = true
-                null
-            }
+        // Credential exchanges outlive this bound service; this callback only changes its UI.
+        pairings.current().whenComplete { saved, error ->
             main.post {
                 if (destroyed) return@post
                 loading = false
-                if (bad) notice = "无法读取本地配对。可用新配对码重新配对。"
+                if (error != null) notice = "无法读取或完成本地配对，可用新配对码重试。"
                 setProfile(saved)
             }
         }
@@ -293,7 +285,7 @@ class VoiceCallService : Service() {
 
     private fun eligible(expectedId: String?): Boolean =
         voice != null && if (expectedId == null) screen == VoiceCallSession.Screen.IDLE
-        else screen == VoiceCallSession.Screen.INCOMING && incomingCallId == expectedId
+        else screen.canConsent() && incomingCallId == expectedId
 
     private fun micPermission(): Boolean =
         checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -322,7 +314,7 @@ class VoiceCallService : Service() {
     }
 
     private fun handleCallState(epoch: Long, call: VoiceCallSession.Screen, nextMuted: Boolean, ring: String?) {
-        if (destroyed || epoch != credentialEpoch) return
+        if (destroyed || epoch != ownerEpoch) return
         screen = call
         incomingCallId = ring
         val videoCall = cameraCallId()
@@ -347,13 +339,15 @@ class VoiceCallService : Service() {
         if (foreground) {
             when (call) {
                 VoiceCallSession.Screen.DIALING, VoiceCallSession.Screen.OUTGOING,
-                VoiceCallSession.Screen.CONNECTING, VoiceCallSession.Screen.IN_CALL -> progressed = true
+                VoiceCallSession.Screen.CONNECTING, VoiceCallSession.Screen.IN_CALL,
+                VoiceCallSession.Screen.RECONNECTING -> progressed = true
                 else -> Unit
             }
             if (call == VoiceCallSession.Screen.AUTH_UNAVAILABLE || call == VoiceCallSession.Screen.CLOSED ||
-                (call == VoiceCallSession.Screen.INCOMING && ring != pendingAcceptId) ||
-                ((progressed || pendingAcceptId != null) &&
-                    (call == VoiceCallSession.Screen.IDLE || call == VoiceCallSession.Screen.OFFLINE))) {
+                (call.canConsent() && ring != pendingAcceptId) ||
+                ((progressed || pendingAcceptId != null) && (call == VoiceCallSession.Screen.ENDING ||
+                    call == VoiceCallSession.Screen.IDLE || call == VoiceCallSession.Screen.OFFLINE ||
+                    call == VoiceCallSession.Screen.INCOMING_OFFLINE))) {
                 dropForeground()
             } else getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification())
         }
@@ -369,7 +363,11 @@ class VoiceCallService : Service() {
         val mute = PendingIntent.getService(this, generation, Intent(this, VoiceCallService::class.java)
             .setAction(ACTION_MUTE).putExtra(EXTRA_GENERATION, generation), flags)
         val detail = screen.voiceFailureText(muted)
-            ?: if (screen == VoiceCallSession.Screen.IN_CALL) "语音通话中" else "正在建立语音通话"
+            ?: when (screen) {
+                VoiceCallSession.Screen.IN_CALL -> "语音通话中"
+                VoiceCallSession.Screen.RECONNECTING -> "信令重连中，可以静音或挂断"
+                else -> "正在建立语音通话"
+            }
         return Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.sym_action_call)
             .setContentTitle("PocketFamily 语音").setContentText(detail)
             .setCategory(Notification.CATEGORY_CALL).setOngoing(true).setOnlyAlertOnce(true)
@@ -388,57 +386,29 @@ class VoiceCallService : Service() {
         pairing = true
         notice = null
         publish()
-        val epoch = credentialEpoch
-        pairingGateway.pair(origin, invite, "PocketFamily Android").whenComplete { created, error ->
-            work {
-                val stored = if (error == null && created != null) synchronized(credentialGuard) {
-                    if (credentialEpoch != epoch) return@work
-                    try {
-                        vault.store(created)
-                        VoiceEndJournal.clear(noBackupFilesDir) // A new pairing, not a token refresh.
-                        true
-                    } catch (_: IOException) { false }
-                } else false
-                main.post {
-                    if (destroyed || credentialEpoch != epoch) return@post
-                    pairing = false
-                    if (stored) setProfile(created)
-                    else {
-                        notice = if (error == null) "无法安全保存配对。" else "配对未完成。请检查 HTTPS 地址和配对码。"
-                        publish()
-                    }
+        pairings.pair(origin, invite).whenComplete { created, error ->
+            main.post {
+                if (destroyed) return@post
+                pairing = false
+                if (created != null && error == null) setProfile(created)
+                else {
+                    notice = "配对未完成。请检查 HTTPS 地址、配对码和本机存储。"
+                    publish()
                 }
             }
         }
     }
 
-    private fun setProfile(saved: DevicePairing?) {
-        profile = saved
+    private fun setProfile(saved: PairingRepository.Credentials?) {
+        credentials = saved
         screen = VoiceCallSession.Screen.OFFLINE
         if (saved == null) {
             publish()
             return
         }
-        val epoch = synchronized(credentialGuard) { ++credentialEpoch }
-        val authSession = AuthSession(RefreshHttpGateway(saved.origin), object : AuthSession.Persistence {
-            override fun save(tokens: AuthSession.Tokens) {
-                synchronized(credentialGuard) {
-                    if (credentialEpoch != epoch) throw IOException("Pairing binding retired")
-                    vault.store(DevicePairing(saved.origin, saved.role, tokens))
-                }
-            }
-
-            override fun clear() {
-                synchronized(credentialGuard) {
-                    if (credentialEpoch == epoch) vault.clear()
-                }
-            }
-        })
-        auth = authSession
-        val current = authSession.replace(saved.tokens)
-        binding = current
+        val epoch = ++ownerEpoch
         try {
-            val owner = VoiceCallSession(this, saved, current, worker) { call, quiet, ring ->
+            val owner = VoiceCallSession(this, saved.device, saved.binding, worker) { call, quiet, ring ->
                 main.post { handleCallState(epoch, call, quiet, ring) }
             }
             voice = owner
@@ -448,20 +418,17 @@ class VoiceCallService : Service() {
     }
 
     private fun forgetDevice() {
-        if (loading || pairing || profile == null || foreground || pending) return
+        if (loading || pairing || foreground || pending) return
+        val current = credentials ?: return
         releaseVoice()
-        profile = null
         loading = true
         screen = VoiceCallSession.Screen.OFFLINE
         publish()
-        work {
-            val removed = synchronized(credentialGuard) {
-                try { vault.clear(); true } catch (_: IOException) { false }
-            }
+        pairings.forget(current).whenComplete { _, error ->
             main.post {
                 if (destroyed) return@post
                 loading = false
-                notice = if (removed) "已清除此机配对。" else "无法清除本地配对。"
+                notice = if (error == null) "已清除此机配对。" else "无法清除本地配对。"
                 publish()
             }
         }
@@ -478,11 +445,6 @@ class VoiceCallService : Service() {
         if (priorAudioMode < 0) return
         priorAudioMode = -1
         try { manager.mode = AudioManager.MODE_NORMAL } catch (_: RuntimeException) { /* already moved away */ }
-    }
-
-    private fun work(task: Runnable) {
-        try { worker.execute(task) }
-        catch (_: RejectedExecutionException) { /* retired service */ }
     }
 
     private fun releasePocket() {
@@ -517,16 +479,10 @@ class VoiceCallService : Service() {
         releasePeerCamera()
         cameraHangupFence = null
         releasePocket()
-        synchronized(credentialGuard) { credentialEpoch++ }
+        ownerEpoch++
         voice?.close()
         voice = null
-        val previous = auth
-        val old = binding
-        if (previous != null && old != null) {
-            auth = null
-            binding = null
-            work { previous.retire(old) }
-        }
+        credentials = null // Retire the view, not a potentially rotating credential.
         resetAudioMode()
     }
 

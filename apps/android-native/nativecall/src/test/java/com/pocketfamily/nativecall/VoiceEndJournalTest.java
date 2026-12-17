@@ -33,6 +33,16 @@ public final class VoiceEndJournalTest {
         assertFalse(create().restore(CALL, NOW + 5));
     }
 
+    @Test public void unboundCancellationOnlyMatchesItsExactOriginatingAttempt() {
+        String attempt = new OutboundCallAttempt().getId();
+        create().rememberAttempt(attempt, NOW);
+        assertTrue(create().restore("arrived-after-close", NOW + 1, attempt));
+        create().rememberAttempt(attempt, NOW);
+        assertFalse(create().restore("other-call", NOW + 1, new OutboundCallAttempt().getId()));
+        create().rememberAttempt(attempt, NOW);
+        assertFalse(create().restore(attempt, NOW + 1)); // Scope is not an ordinary call ID.
+    }
+
     @Test public void invalidOrUnrelatedFirstSnapshotNeverEndsAnotherCall() throws Exception {
         for (String other : new String[]{null, "new-call"}) {
             create().remember(CALL, NOW);

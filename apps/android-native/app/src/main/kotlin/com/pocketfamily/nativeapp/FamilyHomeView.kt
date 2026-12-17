@@ -132,7 +132,6 @@ internal class FamilyHomeView(
 
     fun updateWatching(isRequested: Boolean) {
         requested = isRequested
-        media.keepScreenOn = isRequested
         if (!expanded) expandButton.visibility = if (requested) View.VISIBLE else View.GONE
         placeholder.visibility = if (requested) View.GONE else View.VISIBLE
         art.visibility = placeholder.visibility

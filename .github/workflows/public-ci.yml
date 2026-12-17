@@ -5,11 +5,17 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      camera_track_budget:
+        description: 'Qualified camera track timeout, or diagnostic run with the MediaMTX default'
+        type: choice
+        options: [qualified, mediamtx-default]
+        default: qualified
 
 permissions: {}
 
 concurrency:
-  group: public-pocketfamily-ci-${{ github.event.pull_request.number || github.ref }}
+  group: public-pocketfamily-ci-${{ github.event.pull_request.number || github.ref }}-${{ inputs.camera_track_budget || 'qualified' }}
   cancel-in-progress: true
 
 defaults:
@@ -34,6 +40,8 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 2
           persist-credentials: false
+      - name: Test the public validation gate
+        run: bash .github/scripts/test-public-ci.sh
       - name: Classify the full merge diff without displaying paths
         id: diff
         run: python3 -B .github/scripts/route-public-ci.py
@@ -68,7 +76,30 @@ jobs:
       - name: Install Chromium
         run: bash .github/scripts/public-ci.sh web-chromium-install pnpm exec playwright install --with-deps chromium
       - name: Run Chromium tests with synthetic media and local fixture services
-        run: bash .github/scripts/public-ci.sh web-e2e pnpm test:e2e --trace=off --reporter=line
+        run: bash .github/scripts/public-ci.sh web-e2e pnpm test:e2e --trace=off --reporter=./.github/scripts/playwright-public-reporter.ts
+
+  android-build:
+    name: Android JVM and normal Debug APK gate
+    needs: route
+    if: needs.route.outputs.android == 'focused' || needs.route.outputs.android == 'full'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-android-ci
+      - name: Run Android JVM tests and compile normal debug and test APKs
+        run: >-
+          bash .github/scripts/public-ci.sh native-build
+          apps/android-native/gradlew -p apps/android-native --no-daemon --console plain
+          :nativecall:test :rtcandroid:testDebugUnitTest :rtcandroid:assembleDebug :rtcandroid:assembleDebugAndroidTest
+          :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Check that normal debug APK is not the isolated fixture variant
+        run: bash .github/scripts/public-ci.sh native-debug-identity
 
   android:
     name: Android emulator (${{ matrix.fixture }})
@@ -85,51 +116,17 @@ jobs:
         fixture: ${{ fromJSON(needs.route.outputs.android_profiles) }}
     env:
       PF_TEST_PROFILE: ${{ matrix.fixture }}
+      PF_CAMERA_TRACK_BUDGET: ${{ inputs.camera_track_budget || 'qualified' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
-        with:
-          distribution: temurin
-          java-version: '17'
       - name: Reserve disk for the emulator on the disposable runner
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc
           df -h "$HOME"
-      - name: Install pinned Android SDK tools
-        run: |
-          set -euo pipefail
-          sdk="$RUNNER_TEMP/pocketfamily-android-sdk"
-          archive="$RUNNER_TEMP/android-commandline.zip"
-          curl --fail --location --retry 3 \
-            https://dl.google.com/android/repository/commandlinetools-linux-14742923_latest.zip \
-            --output "$archive"
-          echo "48833c34b761c10cb20bcd16582129395d121b27  $archive" | sha1sum -c -
-          mkdir -p "$sdk/cmdline-tools"
-          unzip -q "$archive" -d "$sdk/cmdline-tools"
-          mv "$sdk/cmdline-tools/cmdline-tools" "$sdk/cmdline-tools/latest"
-          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
-          # sdkmanager exits once it consumes all acknowledgements; yes then gets SIGPIPE.
-          (set +o pipefail; yes | "$manager" --sdk_root="$sdk" --licenses)
-          "$manager" --sdk_root="$sdk" "platform-tools" "platforms;android-36" "build-tools;35.0.0"
-          {
-            echo "ANDROID_HOME=$sdk"
-            echo "ANDROID_SDK_ROOT=$sdk"
-          } >> "$GITHUB_ENV"
-          {
-            echo "$sdk/cmdline-tools/latest/bin"
-            echo "$sdk/platform-tools"
-          } >> "$GITHUB_PATH"
-      - name: Run Android JVM tests and compile normal debug and test APKs
-        run: >-
-          bash .github/scripts/public-ci.sh native-build
-          apps/android-native/gradlew -p apps/android-native --no-daemon
-          :nativecall:test :rtcandroid:assembleDebug :rtcandroid:assembleDebugAndroidTest
-          :app:assembleDebug :app:assembleDebugAndroidTest
-      - name: Check that normal debug APK is not the isolated fixture variant
-        run: bash .github/scripts/public-ci.sh native-debug-identity
+      - uses: ./.github/actions/setup-android-ci
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
@@ -143,14 +140,8 @@ jobs:
         run: |
           bash .github/scripts/public-ci.sh native-chromium-install pnpm install --frozen-lockfile
           command -v google-chrome || command -v google-chrome-stable
-      - name: Install FFmpeg for generated media fixtures
-        run: |
-          sudo apt-get update -o Acquire::Retries=3
-          sudo apt-get install --no-install-recommends -y ffmpeg
-          encoders="$(ffmpeg -hide_banner -encoders 2>/dev/null)"
-          for codec in libx264 libx265 libopus; do
-            grep -E " $codec + " <<<"$encoders"
-          done
+      - name: Verify or install FFmpeg for generated media fixtures
+        run: bash .github/scripts/public-ci.sh native-ffmpeg bash .github/scripts/prepare-ffmpeg.sh
       - name: Enable emulator acceleration
         run: |
           test -e /dev/kvm
@@ -176,7 +167,7 @@ jobs:
 
   verify:
     name: Public PR or manual verification
-    needs: [route, web, android]
+    needs: [route, web, android-build, android]
     if: always() && github.repository_id == '1498934142' && ((github.event_name == 'pull_request' && github.base_ref == 'main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -188,7 +179,9 @@ jobs:
           WEB: ${{ needs.web.result }}
           WANT_ANDROID: ${{ needs.route.outputs.android }}
           ANDROID_PROFILES: ${{ needs.route.outputs.android_profiles }}
+          ANDROID_BUILD: ${{ needs.android-build.result }}
           ANDROID: ${{ needs.android.result }}
+          CAMERA_TRACK_BUDGET: ${{ inputs.camera_track_budget || 'qualified' }}
         run: |
           if [[ "$ROUTE" != success ]]; then
             echo '::error::CI routing failed, was skipped unexpectedly, or was cancelled.'
@@ -202,14 +195,21 @@ jobs:
             esac
           }
           check Web "$WANT_WEB" "$WEB"
-          case "$WANT_ANDROID:$ANDROID_PROFILES:$ANDROID" in
-            'none:["baseline"]:skipped') echo 'Android: not affected.' ;;
-            'focused:["baseline","watch-only"]:success')
-              echo 'Android: both focused profiles passed.' ;;
-            'full:["baseline","handoff","hevc","camera","camera-direct","voice-startup","watch-only"]:success')
-              echo 'Android: all seven profiles passed.' ;;
+          case "$WANT_ANDROID:$ANDROID_PROFILES:$ANDROID_BUILD:$ANDROID" in
+            'none:["baseline"]:skipped:skipped') echo 'Android: not affected.' ;;
+            'focused:["baseline","watch-only"]:success:success')
+              echo 'Android: normal Debug APK gate and both focused profiles passed.' ;;
+            'full:["baseline","handoff","hevc","camera","camera-direct","voice-startup","watch-only"]:success:success')
+              echo 'Android: normal Debug APK gate and all seven profiles passed.' ;;
             *) echo '::error::Android did not complete the exact planned profile set.'; exit 1 ;;
           esac
+          if [[ "$WANT_ANDROID" == full ]]; then
+            case "$CAMERA_TRACK_BUDGET" in
+              qualified) echo 'Camera2: qualified 12s MediaMTX track budget.' ;;
+              mediamtx-default) echo 'Camera2: diagnostic run with the pinned MediaMTX 2s default.' ;;
+              *) echo '::error::Unknown camera track budget.'; exit 1 ;;
+            esac
+          fi
           if [[ "$WANT_WEB:$WANT_ANDROID" == false:none ]]; then
             echo 'No affected Web or Android suite; this is not a test pass.'
           fi

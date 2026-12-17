@@ -52,7 +52,7 @@ else:
                           "directionalFailuresAreDistinctFromConnectedOrEnded"),
         "camera": screen,
         "camera-direct": screen,
-        "voice-startup": screen,
+        "voice-startup": screen + ("voiceCallLifecycleRecoversACommandAndControlPlaneInterruption",),
         "handoff": ("nativeCallSurvivesEmulatorWifiToCellularAndBack",),
         "watch-only": ("pairedHomeCanWatchLatePocketAndReopenWithoutCapturePermissions",),
     }

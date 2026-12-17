@@ -34,22 +34,30 @@ import com.pocketfamily.nativeapp.RouteDialogProbe;
 import com.pocketfamily.nativeapp.VoiceDiagnosticsProbe;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
+import okhttp3.WebSocket;
+import okhttp3.WebSocketListener;
 import org.json.JSONObject;
 import java.io.InputStream;
 import java.net.URI;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.webrtc.DefaultVideoDecoderFactory;
 import org.webrtc.PeerConnectionFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import org.junit.FixMethodOrder;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.junit.runners.MethodSorters;
 
 /** Exercises the actual Activity and microphone foreground service against two real media paths. */
+// The permission-consent fixture needs a fresh app before the later scenario grants permissions.
+@FixMethodOrder(MethodSorters.NAME_ASCENDING)
 @RunWith(AndroidJUnit4.class)
 public final class ScreenOffVoiceTest {
     @Test public void activeNativeCallKeepsSendingRtpWithScreenOffAndStopsOnRemoteHangup() throws Exception {
@@ -58,6 +66,205 @@ public final class ScreenOffVoiceTest {
 
     @Test public void nativeCallSurvivesEmulatorWifiToCellularAndBack() throws Exception {
         exerciseCall(true);
+    }
+
+    /** Existing real fixture: hold only app-bound replies to make the late dial response deterministic;
+     * then exercise actual native activity recovery with an independent web-shaped signaling peer. */
+    @Test public void voiceCallLifecycleRecoversACommandAndControlPlaneInterruption() throws Exception {
+        var args = InstrumentationRegistry.getArguments();
+        String appCode = args.getString("pfStackLifecycleDad");
+        String peerCode = args.getString("pfStackLifecycleHome");
+        assumeTrue("No lifecycle fixture on this invocation", appCode != null && peerCode != null);
+        var instrumentation = InstrumentationRegistry.getInstrumentation();
+        var context = instrumentation.getTargetContext();
+        String pkg = context.getPackageName();
+        assertEquals("com.pocketfamily.nativeapp.fixture", pkg);
+        var ui = instrumentation.getUiAutomation();
+        ui.grantRuntimePermission(pkg, Manifest.permission.RECORD_AUDIO);
+        ui.grantRuntimePermission(pkg, Manifest.permission.POST_NOTIFICATIONS);
+        var endpoint = URI.create(args.getString("pfStackOrigin"));
+        assertEquals("https://127.0.0.1:18443", endpoint.toString());
+        var tls = fixtureTls(args.getString("pfStackCa"));
+        var gateway = new PairingHttpGateway(tls.builder());
+        var repo = PairingRepository.Companion.process(context);
+        assertNull(get(repo.current(), 8));
+        var home = get(gateway.pair(endpoint, peerCode, "CI web peer"), 12);
+        assertEquals(RtcWire.Role.HOME, home.role);
+        var notifications = context.getSystemService(NotificationManager.class);
+        var power = context.getSystemService(PowerManager.class);
+        var actor = Executors.newSingleThreadScheduledExecutor();
+        var factory = NativeAudioPeer.createFactory(context);
+        var media = new Member(home, actor, tls, factory);
+        CallMediaController.Session send = null, read = null;
+        shell(instrumentation, "input keyevent KEYCODE_WAKEUP");
+        shell(instrumentation, "wm dismiss-keyguard");
+        try (var gate = new AppSignalGate();
+             var web = new WebModeSocket(endpoint, home, tls);
+             var activity = ActivityScenario.launch(MainActivity.class)) {
+            eventually("Native pairing UI visible", 12, () -> button(activity, "配对并连接", false));
+            activity.onActivity(app -> {
+                var decor = app.getWindow().getDecorView();
+                ((android.widget.EditText) decor.findViewWithTag("native_pairing_origin"))
+                        .setText(gate.origin().toString());
+                ((android.widget.EditText) decor.findViewWithTag("native_pairing_invite")).setText(appCode);
+            });
+            assertTrue(button(activity, "配对并连接", true));
+            eventually("Native pairing finishes against the isolated server", 20,
+                    () -> button(activity, "发起语音通话", false));
+            var dad = get(repo.current(), 8).getDevice();
+            assertEquals(RtcWire.Role.DAD, dad.role);
+
+            // Server has seen the dial, but the originating Activity still hasn't learned the call ID.
+            gate.holdReplies();
+            try {
+                assertTrue(button(activity, "发起语音通话", true));
+                String cancelled = web.waitCall("ringing", null).getString("id");
+                assertTrue(button(activity, "结束 / 拒接", true));
+                web.waitCall("ended", cancelled);
+            } finally { gate.releaseReplies(); }
+            eventually("Cancellation ack returns the app to Idle, not a late ring", 15,
+                    () -> button(activity, "发起语音通话", false));
+
+            // A browser requesting an external-camera call sees the same agreed voice mode.
+            web.send(new JSONObject().put("type", "call:initiate").put("mode", "external"));
+            var downgraded = web.waitCall("ringing", null);
+            assertEquals("voice", downgraded.getString("mode"));
+            eventually("Native app sees the compatible incoming call", 12,
+                    () -> button(activity, "接听语音", false));
+            assertTrue(button(activity, "结束 / 拒接", true));
+            web.waitCall("ended", downgraded.getString("id"));
+
+            // Simulate the authoritative call surviving Android UI/process recreation.
+            activity.moveToState(Lifecycle.State.CREATED);
+            web.waitPresence("dadOnline", false, null);
+            String active;
+            try (var former = new WebModeSocket(endpoint, dad, tls)) {
+                web.send(new JSONObject().put("type", "call:initiate").put("mode", "video"));
+                var offered = former.waitCall("ringing", null);
+                assertEquals("video", offered.getString("mode")); // No Android socket advertised here.
+                active = offered.getString("id");
+                former.send(new JSONObject().put("type", "call:accept").put("callId", active));
+                former.waitCall("active", active);
+            }
+            web.waitPresence("dadOnline", false, active);
+            activity.moveToState(Lifecycle.State.RESUMED);
+            eventually("An existing call requires explicit UI approval to restore its microphone", 15,
+                    () -> button(activity, "恢复语音", false));
+            assertFalse(callNotification(notifications));
+            assertEquals(0L, VoiceDiagnosticsProbe.receivedBytes(activity));
+            assertFalse(button(activity, "开启视频", false));
+
+            try {
+                assertTrue(button(activity, "恢复语音", true));
+                eventually("Recovery starts with the microphone muted", 12,
+                        () -> button(activity, "取消静音", false));
+                assertTrue(button(activity, "取消静音", true));
+                var published = media.transport.open(active, CallMediaController.Leg.WHIP_SEND, false);
+                send = published.session;
+                get(published.ready, 33);
+                read = media.readWithReadinessRetry(active);
+                requireRtpAfter(media, 0);
+                eventually("Explicit resume creates both voice legs and an ongoing notification", 18,
+                        () -> status(activity, "语音通话中") && callNotification(notifications));
+
+                shell(instrumentation, "input keyevent KEYCODE_SLEEP");
+                eventually("Activity is stopped and the emulator is actually locked", 15,
+                        () -> !power.isInteractive() && activity.getState() == Lifecycle.State.CREATED);
+                gate.pause();
+                web.waitPresence("dadOnline", false, active);
+                long before = get(media.reader.inboundAudioBytes(), 3);
+                SystemClock.sleep(17000); // Passes the old 15s hangup threshold, without touching RTP.
+                assertTrue(callNotification(notifications));
+                long after = get(media.reader.inboundAudioBytes(), 3);
+                assertTrue("RTP grew through the signaling-only pause", after > before);
+                requireRtpAfter(media, after);
+            } finally {
+                gate.resume();
+                shell(instrumentation, "input keyevent KEYCODE_WAKEUP");
+                shell(instrumentation, "wm dismiss-keyguard");
+            }
+            web.waitPresence("dadOnline", true, active);
+            activity.moveToState(Lifecycle.State.RESUMED);
+            eventually("The original, not a replacement, call reconnects", 16,
+                    () -> status(activity, "语音通话中"));
+            web.send(new JSONObject().put("type", "call:hangup").put("callId", active));
+            web.waitCall("ended", active);
+            eventually("Remote hangup fully retires resumed audio", 16,
+                    () -> !callNotification(notifications) && button(activity, "发起语音通话", false));
+        } finally {
+            if (read != null) read.close();
+            if (send != null) send.close();
+            media.socket.close();
+            try { actor.submit(() -> {}).get(4, TimeUnit.SECONDS); }
+            finally {
+                factory.dispose();
+                actor.shutdownNow();
+                forgetFixturePairing(repo);
+            }
+        }
+    }
+
+    /** A browser-shaped fixture doesn't set the native callModes query. */
+    private static final class WebModeSocket implements AutoCloseable {
+        final LinkedBlockingQueue<JSONObject> messages = new LinkedBlockingQueue<>(256);
+        final WebSocket socket;
+
+        WebModeSocket(URI endpoint, DevicePairing paired, FixtureTls tls) throws Exception {
+            Request request = new Request.Builder().url(endpoint.resolve("/ws").toString())
+                    .header("Authorization", "Bearer " + paired.tokens.access()).build();
+            socket = tls.builder().followRedirects(false).build().newWebSocket(request, new WebSocketListener() {
+                @Override public void onMessage(WebSocket transport, String frame) {
+                    try { messages.offer(new JSONObject(frame)); }
+                    catch (org.json.JSONException ignored) { }
+                }
+            });
+            waitFor(item -> "presence:sync".equals(item.optString("type")));
+        }
+
+        void send(JSONObject action) { assertTrue(socket.send(action.toString())); }
+
+        JSONObject waitCall(String status, String id) throws Exception {
+            var match = waitFor(item -> {
+                var call = attachedCall(item);
+                return call != null && status.equals(call.optString("status"))
+                        && (id == null || id.equals(call.optString("id")));
+            });
+            return attachedCall(match);
+        }
+
+        void waitPresence(String key, boolean connected, String callId) throws Exception {
+            waitFor(item -> {
+                var presence = item.optJSONObject("presence");
+                if (presence == null || !presence.has(key) || presence.optBoolean(key) != connected) return false;
+                var call = presence.optJSONObject("activeCall");
+                return callId == null ? call == null : call != null && callId.equals(call.optString("id"));
+            });
+        }
+
+        private JSONObject waitFor(java.util.function.Predicate<JSONObject> accepted) throws Exception {
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(24);
+            while (System.nanoTime() < until) {
+                var item = messages.poll(150, TimeUnit.MILLISECONDS);
+                if (item == null) continue;
+                assertNotEquals("Fixture signaling rejected an action", "error", item.optString("type"));
+                if (accepted.test(item)) return item;
+            }
+            throw new AssertionError("Expected authenticated signaling event not seen");
+        }
+
+        private static JSONObject attachedCall(JSONObject item) {
+            var direct = item.optJSONObject("call");
+            if (direct != null) return direct;
+            var presence = item.optJSONObject("presence");
+            return presence == null ? null : presence.optJSONObject("activeCall");
+        }
+
+        @Override public void close() { socket.cancel(); }
+    }
+
+    private static void forgetFixturePairing(PairingRepository repo) throws Exception {
+        var pairing = get(repo.current(), 8);
+        if (pairing != null) get(repo.forget(pairing), 8);
     }
 
     private void exerciseCall(boolean handoff) throws Exception {
@@ -88,8 +295,8 @@ public final class ScreenOffVoiceTest {
         // The bilateral fixture must prove viewing alone doesn't grant or request camera.
         if (!handoff && !cameraEnabled) ui.grantRuntimePermission(pkg, Manifest.permission.CAMERA);
 
-        var vault = new PairingVault(context);
-        assertNull("The disposable fixture must start unpaired", vault.load());
+        var repository = PairingRepository.Companion.process(context);
+        assertNull("The disposable fixture must start unpaired", get(repository.current(), 8));
         var tls = fixtureTls(args.getString("pfStackCa"));
         var gateway = new PairingHttpGateway(tls.builder());
         OkHttpClient cameraControl = cameraEnabled
@@ -99,9 +306,7 @@ public final class ScreenOffVoiceTest {
                 .url("https://127.0.0.1:18444/camera-uplink")
                 .header("x-pf-emulator-key", args.getString("pfStackFaultKey")).build() : null;
         var endpoint = URI.create(args.getString("pfStackOrigin"));
-        var home = get(gateway.pair(endpoint, appHome, "CI foreground service"), 12);
         var dad = get(gateway.pair(endpoint, appDad, "CI remote peer"), 12);
-        assertEquals(RtcWire.Role.HOME, home.role);
         assertEquals(RtcWire.Role.DAD, dad.role);
         var actor = Executors.newSingleThreadScheduledExecutor();
         var factory = NativeAudioPeer.createFactory(context);
@@ -111,7 +316,8 @@ public final class ScreenOffVoiceTest {
         var cameraDecoder = cameraEnabled ? PeerConnectionFactory.builder()
                 .setVideoDecoderFactory(new DefaultVideoDecoderFactory(null)).createPeerConnectionFactory() : null;
         try (var gate = delayedPeer ? new AppSignalGate() : null) {
-            vault.store(gate == null ? home : new DevicePairing(gate.origin(), home.role, home.tokens));
+            var home = get(repository.pair(gate == null ? endpoint : gate.origin(), appHome), 12).getDevice();
+            assertEquals(RtcWire.Role.HOME, home.role);
             remote.socket.start();
             get(remote.online, 12);
             shell(instrumentation, "input keyevent KEYCODE_WAKEUP");
@@ -124,10 +330,9 @@ public final class ScreenOffVoiceTest {
                 }
                 assertTrue(button(activity, "发起语音通话", true));
                 String id = remote.waitCall("ringing", null).getString("id");
-                assertTrue(get(remote.socket.send(SignalingSocket.Command.ACCEPT, id, false), 4));
-                remote.waitMediaPermission(id);
-
                 try {
+                    assertTrue(get(remote.socket.send(SignalingSocket.Command.ACCEPT, id, false), 4));
+                    remote.waitMediaPermission(id);
                     if (!handoff) {
                         if (delayedPeer) {
                             long releaseAt = SystemClock.elapsedRealtime() + 8000;
@@ -223,10 +428,12 @@ public final class ScreenOffVoiceTest {
                             assertEquals(PackageManager.PERMISSION_DENIED,
                                     context.checkSelfPermission(Manifest.permission.CAMERA));
                             assertEquals(0L, serverUplink(cameraControl, cameraUplink));
+                            activity.onActivity(app -> assertNotEquals("Peer video without Pocket preview keeps the visible screen awake",
+                                    0, app.getWindow().getAttributes().flags & android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
                             requireRtpAfter(remote, get(remote.reader.inboundAudioBytes(), 3));
                             ui.grantRuntimePermission(pkg, Manifest.permission.CAMERA);
                             assertTrue(button(activity, "开启视频", true));
-                            eventually("Virtual Camera2 must emit its first frame and connect", 45,
+                            eventually("Virtual Camera2 must publish encoded outbound video RTP", 45,
                                     () -> taggedText(activity, "native_camera_status", "正在发送手机画面"));
                             var frames = new AtomicInteger();
                             var decoded = new CompletableFuture<Void>();
@@ -321,7 +528,7 @@ public final class ScreenOffVoiceTest {
                 if (cameraDecoder != null) cameraDecoder.dispose();
                 factory.dispose();
                 actor.shutdownNow();
-                vault.clear();
+                forgetFixturePairing(repository);
             }
         }
     }
@@ -330,13 +537,33 @@ public final class ScreenOffVoiceTest {
     private static void exerciseStalePermissionAndOfflineEnd(Instrumentation instrumentation,
             ActivityScenario<MainActivity> activity, Member remote, AppSignalGate gate,
             NotificationManager notifications) throws Exception {
+        var owned = new AtomicReference<String>();
+        try {
+            stalePermissionAndOfflineEnd(instrumentation, activity, remote, gate, notifications, owned);
+        } catch (Exception | AssertionError failed) {
+            gate.resume();
+            try {
+                String id = owned.get();
+                if (id != null && get(remote.socket.send(SignalingSocket.Command.HANGUP, id, false), 4))
+                    remote.waitEnded(id);
+            } catch (Exception | AssertionError cleanup) {
+                failed.addSuppressed(cleanup);
+            }
+            throw failed;
+        }
+    }
+
+    private static void stalePermissionAndOfflineEnd(Instrumentation instrumentation,
+            ActivityScenario<MainActivity> activity, Member remote, AppSignalGate gate,
+            NotificationManager notifications, AtomicReference<String> owned) throws Exception {
         var ui = instrumentation.getUiAutomation();
         var info = ui.getServiceInfo();
         int oldFlags = info.flags;
         info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
         ui.setServiceInfo(info);
-        String ring = incoming(activity, remote);
+        String ring;
         try {
+            ring = incoming(activity, remote, owned);
             for (String permission : new String[]{Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS}) {
                 assertEquals(PackageManager.PERMISSION_DENIED,
                         instrumentation.getTargetContext().checkSelfPermission(permission));
@@ -347,9 +574,10 @@ public final class ScreenOffVoiceTest {
                         () -> permissionButton(ui, buttonId, false));
                 assertTrue(get(remote.socket.send(SignalingSocket.Command.CANCEL, ring, false), 4));
                 remote.waitEnded(ring);
+                owned.compareAndSet(ring, null);
                 eventually("Original ring must disappear under the open permission dialog", 8,
                         () -> status(activity, "已连接 · 可发起语音"));
-                String replacement = incoming(activity, remote);
+                String replacement = incoming(activity, remote, owned);
                 assertNotEquals(ring, replacement);
                 ring = replacement;
                 eventually("Grant permission only after the ring has changed", 8,
@@ -374,13 +602,20 @@ public final class ScreenOffVoiceTest {
         // A was rejected locally during a real WSS outage. The caller cancels it and
         // starts B before we reconnect; a pending decline must never leak into B.
         interruptApp(remote, ring, gate);
+        eventually("An offline cached ring can be declined but not accepted", 8,
+                () -> !button(activity, "接听语音", false) && !button(activity, "仅接听语音", false)
+                        && button(activity, "结束 / 拒接", false)
+                        && status(activity, "信令重连中 · 可先拒接来电"));
+        assertFalse("Offline ring cannot retain microphone foreground mode", callNotification(notifications));
         assertTrue(button(activity, "结束 / 拒接", true));
         eventually("Offline decline must retire the local ring", 5,
                 () -> status(activity, "已在本机挂断，等待同步"));
         assertTrue(get(remote.socket.send(SignalingSocket.Command.CANCEL, ring, false), 4));
         remote.waitEnded(ring);
+        owned.compareAndSet(ring, null);
         assertTrue(get(remote.socket.send(SignalingSocket.Command.INITIATE_VOICE, null, false), 4));
         String fresh = remote.waitCall("ringing", null).getString("id");
+        owned.set(fresh);
         assertNotEquals(ring, fresh);
         gate.resume();
         eventually("A new call survives stale offline rejection", 12, () -> button(activity, "接听语音", false));
@@ -411,6 +646,7 @@ public final class ScreenOffVoiceTest {
             gate.resume();
             activity.moveToState(Lifecycle.State.RESUMED);
             remote.waitEnded(fresh);
+            owned.compareAndSet(fresh, null);
             eventually("Same-call acknowledgement clears the intent and permits redial", 12,
                     () -> !record.exists() && button(activity, "发起语音通话", false) && !callNotification(notifications));
         } finally {
@@ -419,9 +655,11 @@ public final class ScreenOffVoiceTest {
         }
     }
 
-    private static String incoming(ActivityScenario<MainActivity> activity, Member remote) throws Exception {
+    private static String incoming(ActivityScenario<MainActivity> activity, Member remote,
+            AtomicReference<String> owned) throws Exception {
         assertTrue(get(remote.socket.send(SignalingSocket.Command.INITIATE_VOICE, null, false), 4));
         String id = remote.waitCall("ringing", null).getString("id");
+        owned.set(id);
         eventually("The native UI must show the incoming voice ring", 10,
                 () -> button(activity, "接听语音", false));
         return id;

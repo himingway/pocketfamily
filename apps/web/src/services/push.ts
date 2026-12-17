@@ -61,20 +61,42 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
 export async function subscribeBrowserPush(
   vapidPublicKey: string,
 ): Promise<PushSubscriptionPayload> {
-  const permission = await Notification.requestPermission();
+  const permission = Notification.permission === "granted"
+    ? "granted" : await Notification.requestPermission();
   if (permission !== "granted") {
     throw new Error("未授予通知权限");
   }
 
   const reg = await navigator.serviceWorker.ready;
+  const applicationServerKey = urlBase64ToUint8Array(vapidPublicKey);
   let sub = await reg.pushManager.getSubscription();
-  if (!sub) {
-    sub = await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
-    });
+  if (sub && !subscriptionMatchesKey(sub, applicationServerKey)) {
+    await sub.unsubscribe();
+    sub = null;
   }
+  if (!sub) {
+    sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
+  }
+  return pushPayload(sub);
+}
 
+/** Rebind an already-approved subscription without requesting another permission. */
+export async function readExistingBrowserPush(vapidPublicKey: string): Promise<PushSubscriptionPayload | null> {
+  if (Notification.permission !== "granted") return null;
+  const registration = await navigator.serviceWorker.getRegistration();
+  const sub = await registration?.pushManager.getSubscription();
+  return sub && subscriptionMatchesKey(sub, urlBase64ToUint8Array(vapidPublicKey))
+    ? pushPayload(sub) : null;
+}
+
+function subscriptionMatchesKey(sub: PushSubscription, key: Uint8Array): boolean {
+  const actual = sub.options?.applicationServerKey;
+  if (!actual) return true; // Some browser versions do not expose the stored key.
+  const bytes = new Uint8Array(actual);
+  return bytes.length === key.length && key.every((value, index) => value === bytes[index]);
+}
+
+function pushPayload(sub: PushSubscription): PushSubscriptionPayload {
   const json = sub.toJSON();
   if (!json.endpoint || !json.keys?.p256dh || !json.keys?.auth) {
     throw new Error("浏览器返回的 PushSubscription 缺少密钥字段");

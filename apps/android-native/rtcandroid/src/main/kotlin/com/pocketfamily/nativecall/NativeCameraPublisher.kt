@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.os.SystemClock
 import android.util.Log
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
@@ -31,6 +32,9 @@ class NativeCameraPublisher(context: Context, pairing: DevicePairing, binding: A
     private val stopped = CompletableFuture<Void>()
     private val firstFrame = CompletableFuture<Void>()
     private val closing = AtomicBoolean()
+    private val stopCause = AtomicReference<Throwable>()
+
+    class StreamInterrupted internal constructor() : IllegalStateException("Camera RTP is not advancing")
     private val frameGuard = Any()
     private var leg: CallMediaController.Session? = null
     private var factory: PeerConnectionFactory? = null
@@ -71,9 +75,7 @@ class NativeCameraPublisher(context: Context, pairing: DevicePairing, binding: A
                             val video = track
                             if (closing.get() || kind != camera || video == null)
                                 throw IllegalStateException("Camera session retired")
-                            peers.publishCamera(links, video).also {
-                                if ((app.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) sender.set(it)
-                            }
+                            peers.publishCamera(links, video).also(sender::set)
                         }
                     }, worker)
                     val opened = transport.open(callId, camera, false)
@@ -90,10 +92,13 @@ class NativeCameraPublisher(context: Context, pairing: DevicePairing, binding: A
                     }.whenComplete completion@{ _, failure ->
                         if (closing.get()) return@completion
                         if (failure != null) fail(failure)
-                        else {
-                            ready.complete(null)
-                            if (sender.get() != null) scheduleDiagnostics()
-                             watchConnection(opened.session)
+                        else work {
+                            if (!closing.get()) {
+                                watchProgress(opened.session, VideoRtpWatch(SystemClock.elapsedRealtime(), 12_000),
+                                    AtomicReference())
+                                if ((app.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0)
+                                    scheduleDiagnostics()
+                            }
                         }
                     }
                 } catch (_: RuntimeException) {
@@ -103,18 +108,26 @@ class NativeCameraPublisher(context: Context, pairing: DevicePairing, binding: A
         }
     }
 
-    private fun watchConnection(session: CallMediaController.Session): Unit = work {
-        if (!closing.get()) worker.schedule({
-            if (!closing.get()) {
-                if (session.health() == CallMediaController.Health.FAILED) {
-                    fail(IllegalStateException("Camera connection closed"))
-                } else watchConnection(session)
+    private fun watchProgress(session: CallMediaController.Session, watch: VideoRtpWatch,
+                              sample: AtomicReference<VideoRtpWatch.Sample>) {
+        if (closing.get()) return
+        if (session.health() == CallMediaController.Health.FAILED) {
+            fail(StreamInterrupted())
+            return
+        }
+        when (watch.update(SystemClock.elapsedRealtime(), sample.getAndSet(null))) {
+            VideoRtpWatch.State.FLOWING -> ready.complete(null)
+            VideoRtpWatch.State.STALLED -> {
+                fail(StreamInterrupted())
+                return
             }
-        }, 2, TimeUnit.SECONDS)
+            VideoRtpWatch.State.WAITING -> Unit
+        }
+        sender.get()?.videoProgress(sample::set)
+        worker.schedule({ watchProgress(session, watch, sample) }, 1, TimeUnit.SECONDS)
     }
 
-    private fun scheduleDiagnostics() = work {
-        if (closing.get()) return@work
+    private fun scheduleDiagnostics() {
         for (delay in longArrayOf(2, 8)) {
             worker.schedule(diagnostic@{
                 val peer = sender.get()
@@ -202,11 +215,14 @@ class NativeCameraPublisher(context: Context, pairing: DevicePairing, binding: A
     private fun stopForHardware() = fail(IllegalStateException("Camera capture stopped"))
 
     private fun fail(error: Throwable) {
+        stopCause.compareAndSet(null, error)
         ready.completeExceptionally(error)
         close()
     }
 
+    fun failure(): Throwable? = stopCause.get()
     fun ready(): CompletionStage<Void> = ready
+    /** Finishes only after Camera2 and the WHIP sidecar have been released. */
     fun stopped(): CompletionStage<Void> = stopped
 
     private fun work(action: Runnable) {
@@ -224,7 +240,6 @@ class NativeCameraPublisher(context: Context, pairing: DevicePairing, binding: A
         }
         ready.cancel(false)
         firstFrame.cancel(false)
-        stopped.complete(null)
         sender.set(null)
         work {
             try {
@@ -240,6 +255,7 @@ class NativeCameraPublisher(context: Context, pairing: DevicePairing, binding: A
                 release { factory?.dispose() }
                 release { egl?.release() }
                 worker.shutdown()
+                stopped.complete(null)
             }
         }
     }

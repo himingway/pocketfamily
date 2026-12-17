@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
@@ -5,9 +6,9 @@ import { expect, test, type Page } from "@playwright/test";
 import { buildServerApp, type PocketFamilyApp } from "../../apps/server/dist/app.js";
 import type { ServerConfig } from "../../apps/server/dist/config.js";
 
-const MOCK_MTX_PASS = "ULTRA_SECRET_MTX_PASS_9981";
-const ADMIN_SECRET = "test-admin-secret-e2e-2026";
-const JWT_SECRET = "e2e-jwt-signing-secret-must-be-at-least-32-chars!!";
+const MOCK_MTX_PASS = randomBytes(32).toString("hex");
+const ADMIN_SECRET = randomBytes(32).toString("hex");
+const JWT_SECRET = randomBytes(32).toString("hex");
 
 interface MockMediaMtxFullStats {
   whipPostPaths: string[];
@@ -340,6 +341,7 @@ async function startFullMockMediaMtx(peerHostPage: Page, relayPhoneCameras = fal
 async function startRealControlServer(
   mtx: MockMediaMtxFullHandle,
   bilateralCamera = false,
+  pushEnabled = false,
 ): Promise<{ pfApp: PocketFamilyApp; baseUrl: string }> {
   const config: ServerConfig = {
     host: "127.0.0.1",
@@ -370,13 +372,13 @@ async function startRealControlServer(
     pocket4PollIntervalMs: 300,
     callRingTimeoutMs: 45_000,
     peerDisconnectGraceMs: 10_000,
-    vapidPublicKey: null,
+    vapidPublicKey: pushEnabled ? "AQ" : null,
     vapidPrivateKey: null,
     vapidSubject: "mailto:test@example.com",
     staticWebDir: path.resolve(process.cwd(), "apps/web/dist"),
   };
 
-  const pfApp = await buildServerApp({ config });
+  const pfApp = await buildServerApp({ config, pushSenderFn: pushEnabled ? async () => {} : undefined });
   pfApp.mediamtxApi.startPolling();
   const baseUrl = await pfApp.app.listen({ host: "127.0.0.1", port: 0 });
   return { pfApp, baseUrl };
@@ -937,9 +939,48 @@ test.describe("PocketFamily Full-Stack Real Chromium E2E (apps/web + apps/server
     const dad1Ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const dad2Ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const homeCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    type VoicePackets = { sent: number; received: number };
+    const observeVoicePackets = () => {
+      const connections: RTCPeerConnection[] = [];
+      const Original = window.RTCPeerConnection;
+      window.RTCPeerConnection = class extends Original {
+        constructor(config?: RTCConfiguration) {
+          super(config);
+          connections.push(this);
+        }
+      };
+      Object.assign(window, {
+        __pfVoicePackets: async (): Promise<VoicePackets> => {
+          const packets: VoicePackets = { sent: 0, received: 0 };
+          for (const pc of connections) {
+            if (pc.connectionState !== "connected") continue;
+            const report = await pc.getStats();
+            report.forEach((stat) => {
+              if ((stat.kind ?? stat.mediaType) !== "audio") return;
+              if (stat.type === "outbound-rtp") packets.sent += stat.packetsSent ?? 0;
+              if (stat.type === "inbound-rtp") packets.received += stat.packetsReceived ?? 0;
+            });
+          }
+          return packets;
+        },
+      });
+    };
+    await Promise.all([dad1Ctx.addInitScript(observeVoicePackets), homeCtx.addInitScript(observeVoicePackets)]);
     const dad1Page = await dad1Ctx.newPage();
     const dad2Page = await dad2Ctx.newPage();
     const homePage = await homeCtx.newPage();
+    const voicePackets = () => Promise.all([dad1Page, homePage].map((page) =>
+      page.evaluate(() => (window as unknown as { __pfVoicePackets: () => Promise<VoicePackets> }).__pfVoicePackets()),
+    ));
+    const countVoiceTransports = () => ({
+      publishers: mtx.stats.whipPostPaths.filter((p) => p.startsWith("call/")).length,
+      readers: mtx.stats.whepPostPaths.filter((p) => p.startsWith("call/")).length,
+      deletes: mtx.stats.deletedPaths.filter((p) => p.startsWith("call/")).length,
+    });
+    const voiceContinued = async (previous: VoicePackets[]): Promise<boolean> =>
+      (await voicePackets()).every((now, i) =>
+        now.sent > previous[i].sent && now.received > previous[i].received,
+      );
 
     try {
       const [dadCode1, dadCode2, homeCode] = await Promise.all([
@@ -968,13 +1009,26 @@ test.describe("PocketFamily Full-Stack Real Chromium E2E (apps/web + apps/server
         )
         .toBe(true);
 
-      // Simulate DJI Pocket 4 battery/network drop mid-call -> call MUST stay alive!
+      await expect.poll(
+        async () => (await voicePackets()).every(({ sent, received }) => sent > 0 && received > 0),
+        { timeout: 10_000 },
+      ).toBe(true);
+      const beforeDrop = await voicePackets();
+      const voiceTransports = countVoiceTransports();
+      const callId = pfApp.callManager.currentCall?.id;
+      expect(callId).toBeTruthy();
+
+      // Pocket status and voice readiness are independent; check the fallback and actual packet progress.
       mtx.setPocket4Online(false);
-      await expect(homePage.locator("text=外置镜头暂未推流 · 语音已接通")).toBeVisible({
+      await expect(homePage.getByTestId("active-call-screen").getByText("外置镜头暂未推流")).toBeVisible({
         timeout: 6_000,
       });
       await expect(dad1Page.getByTestId("active-call-screen")).toBeVisible();
       await expect(homePage.getByTestId("active-call-screen")).toBeVisible();
+      await expect.poll(() => voiceContinued(beforeDrop), { timeout: 8_000 }).toBe(true);
+      expect(pfApp.callManager.currentCall).toMatchObject({ id: callId, status: "active" });
+      expect(countVoiceTransports()).toEqual(voiceTransports);
+      const beforeRecovery = await voicePackets();
 
       // Pocket 4 reconnects -> Home automatically resumes HD video while call stays uninterrupted
       mtx.setPocket4Online(true);
@@ -988,6 +1042,10 @@ test.describe("PocketFamily Full-Stack Real Chromium E2E (apps/web + apps/server
           { timeout: 10_000 },
         )
         .toBe(true);
+
+      await expect.poll(() => voiceContinued(beforeRecovery), { timeout: 8_000 }).toBe(true);
+      expect(pfApp.callManager.currentCall).toMatchObject({ id: callId, status: "active" });
+      expect(countVoiceTransports()).toEqual(voiceTransports);
 
       // End call cleanly, then pair Dad Phone 2 -> Dad Phone 1 gracefully sees preemption notice
       await dad1Page.getByTestId("call-hangup-btn").click();
@@ -1192,7 +1250,8 @@ test.describe("PocketFamily Full-Stack Real Chromium E2E (apps/web + apps/server
     }
   });
 
-  test("Local hangup stops capture while signaling cannot send and retries on reconnect", async ({ browser }) => {
+  test("Offline call ending survives reconnect and reload; stale calls never restart the microphone", async ({ browser }) => {
+    test.setTimeout(70_000);
     const hostCtx = await browser.newContext();
     const mtx = await startFullMockMediaMtx(await hostCtx.newPage());
     const { pfApp, baseUrl } = await startRealControlServer(mtx);
@@ -1260,12 +1319,182 @@ test.describe("PocketFamily Full-Stack Real Chromium E2E (apps/web + apps/server
       await expect.poll(() => pfApp.callManager.currentCall, { timeout: 8000 }).toBeNull();
       await expect(home.getByTestId("active-call-screen")).toBeHidden();
       expect(await micStates()).toEqual(beforeHangup.map(() => "ended"));
+
+      // A fresh tab needs explicit consent even when the server legitimately still has an active call.
+      await dad.getByTestId("call-voice-btn").click();
+      await home.getByTestId("accept-call-btn").click();
+      await expect.poll(micStates).toContain("live");
+      await dad.getByTestId("call-mute-btn").click();
+      await expect.poll(() => pfApp.callManager.currentCall?.media.dadAudioMuted).toBe(true);
+      await dad.reload();
+      await expect(dad.getByTestId("restore-call-overlay")).toBeVisible();
+      expect(await micStates()).toEqual([]);
+      await dad.getByTestId("resume-call-btn").click();
+      await expect(dad.getByTestId("call-mute-btn")).toContainText("已静音");
+      expect(await micStates()).toEqual([]);
+      await dad.getByTestId("call-mute-btn").click();
+      await expect.poll(micStates).toEqual(["live"]);
+
+      // Close the old page before the queued end has made it to the server.
+      await dad.evaluate(() =>
+        (window as unknown as { __blockSignalingSend: () => void }).__blockSignalingSend(),
+      );
+      await dad.getByTestId("call-hangup-btn").click();
+      expect(await micStates()).toEqual(["ended"]);
+      expect(pfApp.callManager.currentCall?.status).toBe("active");
+      await dad.reload();
+      await expect.poll(() => pfApp.callManager.currentCall, { timeout: 8000 }).toBeNull();
+      await expect(dad.getByTestId("restore-call-overlay")).toBeHidden();
+      await expect(dad.getByTestId("active-call-screen")).toBeHidden();
+      expect(await micStates()).toEqual([]);
+
+      // An offline cancel is also terminal even if the peer answers before reconnect.
+      await dad.getByTestId("call-voice-btn").click();
+      await expect(home.getByTestId("call-ringing-overlay")).toBeVisible();
+      await dad.evaluate(() =>
+        (window as unknown as { __blockSignalingSend: () => void }).__blockSignalingSend(),
+      );
+      await dad.getByTestId("cancel-call-btn").click();
+      await home.getByTestId("accept-call-btn").click();
+      await expect.poll(() => pfApp.callManager.currentCall?.status).toBe("active");
+      await expect(dad.getByTestId("active-call-screen")).toBeHidden();
+      expect(await micStates()).toEqual([]);
+      await dad.reload();
+      await expect.poll(() => pfApp.callManager.currentCall, { timeout: 8000 }).toBeNull();
+      expect(await micStates()).toEqual([]);
     } finally {
       await dadCtx.close();
       await homeCtx.close();
       await pfApp.app.close();
       await mtx.close();
       await hostCtx.close();
+    }
+  });
+
+  test("Reports a failed receive leg and retries it without rebuilding the publisher", async ({ browser }) => {
+    const host = await browser.newContext();
+    const mtx = await startFullMockMediaMtx(await host.newPage());
+    const { pfApp, baseUrl } = await startRealControlServer(mtx);
+    const dadCtx = await browser.newContext();
+    const homeCtx = await browser.newContext();
+    try {
+      const [dad, home] = await Promise.all([dadCtx.newPage(), homeCtx.newPage()]);
+      const [dadCode, homeCode] = await Promise.all([createInviteCode(baseUrl, "dad"), createInviteCode(baseUrl, "home")]);
+      await pairInBrowser(dad, baseUrl, dadCode, "Dad");
+      await pairInBrowser(home, baseUrl, homeCode, "Home");
+      let readerChecks = 0;
+      await dad.route("**/api/rtc/whep/call/home", (route) => {
+        if (route.request().method() === "OPTIONS") readerChecks += 1;
+        // Test the app's terminal/retry UI independently of fixture browser ICE behavior.
+        return route.fulfill({ status: 403, body: "Unable to open receive channel" });
+      });
+      await expect(dad.locator("header")).toContainText("家里在线");
+      await dad.getByTestId("call-voice-btn").click();
+      await home.getByTestId("accept-call-btn").click();
+      await expect(dad.getByTestId("retry-voice-downlink")).toBeVisible();
+      await expect(dad.getByTestId("call-mute-btn")).toBeEnabled();
+      await expect(dad.getByText("语音通道未完全接通")).toBeVisible();
+      await expect.poll(() => mtx.stats.whipPostPaths.filter((p) => p === "call/dad").length).toBe(1);
+      const priorChecks = readerChecks;
+      await dad.getByTestId("retry-voice-downlink").click({ timeout: 5_000 });
+      await expect.poll(() => readerChecks, { timeout: 5_000 }).toBe(priorChecks + 1);
+      await expect(dad.getByTestId("retry-voice-downlink")).toBeVisible();
+      expect(mtx.stats.whipPostPaths.filter((p) => p === "call/dad")).toHaveLength(1);
+      await dad.getByTestId("call-hangup-btn").click();
+    } finally {
+      await Promise.allSettled([dadCtx.close(), homeCtx.close()]);
+      await pfApp.app.close();
+      await mtx.close();
+      await host.close();
+    }
+  });
+
+  test("Replacing a paired Web tab closes its phone-camera capture during an active call", async ({ browser }) => {
+    const host = await browser.newContext();
+    const mtx = await startFullMockMediaMtx(await host.newPage(), true);
+    const { pfApp, baseUrl } = await startRealControlServer(mtx, true);
+    const dadCtx = await browser.newContext();
+    const homeCtx = await browser.newContext();
+    try {
+      await dadCtx.addInitScript(() => {
+        Object.defineProperty(document, "visibilityState", { get: () => "visible" });
+        const tracks: MediaStreamTrack[] = [];
+        const get = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+        navigator.mediaDevices.getUserMedia = async (constraints) => {
+          const stream = await get(constraints);
+          tracks.push(...stream.getTracks());
+          return stream;
+        };
+        Object.assign(window, { __tracks: () => tracks.map((track) => [track.kind, track.readyState]) });
+      });
+      const [dad, home] = await Promise.all([dadCtx.newPage(), homeCtx.newPage()]);
+      const [dadCode, homeCode] = await Promise.all([createInviteCode(baseUrl, "dad"), createInviteCode(baseUrl, "home")]);
+      await pairInBrowser(dad, baseUrl, dadCode, "Dad");
+      await pairInBrowser(home, baseUrl, homeCode, "Home");
+      await expect(dad.locator("header")).toContainText("家里在线");
+      await dad.getByTestId("call-voice-btn").click();
+      await home.getByTestId("accept-call-btn").click();
+      await dad.getByTestId("phone-video-toggle").click();
+      const tracks = (page: Page) => page.evaluate(() =>
+        (window as unknown as { __tracks: () => [string, string][] }).__tracks());
+      await expect.poll(() => tracks(dad)).toContainEqual(["video", "live"]);
+      const newDadTab = await dadCtx.newPage();
+      await newDadTab.goto(baseUrl);
+      await expect(newDadTab.getByTestId("restore-call-overlay")).toBeVisible();
+      await expect(dad.getByTestId("active-call-screen")).toBeHidden();
+      await expect.poll(() => tracks(dad)).toEqual(expect.arrayContaining([["audio", "ended"], ["video", "ended"]]));
+      expect(await tracks(newDadTab)).toEqual([]);
+      await newDadTab.getByTestId("discard-call-btn").click();
+      await expect.poll(() => pfApp.callManager.currentCall).toBeNull();
+    } finally {
+      await Promise.allSettled([dadCtx.close(), homeCtx.close()]);
+      await pfApp.app.close();
+      await mtx.close();
+      await host.close();
+    }
+  });
+
+  test("Re-pairing binds the previously approved browser push subscription to the new device", async ({ browser }) => {
+    const host = await browser.newContext();
+    const mtx = await startFullMockMediaMtx(await host.newPage());
+    const { pfApp, baseUrl } = await startRealControlServer(mtx, false, true);
+    const context = await browser.newContext();
+    try {
+      await context.addInitScript(() => {
+        Object.defineProperty(Notification, "permission", { get: () => "granted" });
+        Notification.requestPermission = async () => {
+          throw new Error("re-binding an existing subscription does not need to prompt");
+        };
+        const persisted = {
+          options: { applicationServerKey: Uint8Array.of(1).buffer },
+          toJSON: () => ({
+            endpoint: "https://push.example/pocketfamily-ci",
+            keys: { p256dh: "test-ecdh", auth: "test-push-auth" },
+          }),
+        };
+        navigator.serviceWorker.getRegistration = async () => ({
+          pushManager: { getSubscription: async () => persisted },
+        }) as unknown as ServiceWorkerRegistration;
+      });
+      const page = await context.newPage();
+      const bindIds = () => pfApp.db.listPushSubscriptionsForRole("dad").map((sub) => sub.deviceId);
+      await pairInBrowser(page, baseUrl, await createInviteCode(baseUrl, "dad"), "Original");
+      await expect.poll(bindIds).toHaveLength(1);
+      const before = bindIds()[0];
+      await page.getByTestId("open-settings-btn").click();
+      await expect(page.getByTestId("settings-modal").getByText("已开启", { exact: true })).toBeVisible();
+      await page.getByTestId("logout-btn").click();
+      await expect.poll(bindIds).toEqual([]);
+      await pairInBrowser(page, baseUrl, await createInviteCode(baseUrl, "dad"), "Re-paired");
+      await expect.poll(bindIds).toHaveLength(1);
+      expect(bindIds()[0]).not.toBe(before);
+      await page.getByTestId("open-settings-btn").click();
+      await expect(page.getByTestId("settings-modal").getByText("已开启", { exact: true })).toBeVisible();
+    } finally {
+      await context.close();
+      await pfApp.app.close();
+      await mtx.close();
+      await host.close();
     }
   });
 

@@ -56,8 +56,9 @@ def classify(paths):
             web = docker = True
         elif p in {
             b".github/workflows/public-ci.yml", b".github/scripts/public-ci.sh",
-            b".github/scripts/check-test-results.py",
-        }:
+            b".github/scripts/check-test-results.py", b".github/scripts/prepare-ffmpeg.sh",
+            b".github/scripts/test-public-ci.sh",
+        } or p.startswith(b".github/actions/setup-android-ci/"):
             web = True
             android = "full"
         else:

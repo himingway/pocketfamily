@@ -5,8 +5,10 @@ import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.pocketfamily.nativecall.PeerPhoneCameraStream
@@ -18,12 +20,21 @@ import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 
 /** UI-only, opt-in reading of the other phone. The local camera remains under its own consent gate. */
-internal class PeerPhoneCameraPanel(context: Context, private val observer: VoiceCallService.Observer) {
+internal class PeerPhoneCameraPanel(
+    context: Context,
+    private val observer: VoiceCallService.Observer,
+    private val onWatchChanged: () -> Unit,
+) {
     private val main = Handler(Looper.getMainLooper())
     private val recovery = PocketPreviewRecovery()
     private val surface = SurfaceViewRenderer(context).apply {
         tag = "native_peer_camera_video"
         visibility = View.GONE
+    }
+    private val stage = FrameLayout(context).apply {
+        visibility = View.GONE
+        // AT_MOST measurements allow aspect-fit for a portrait phone camera too.
+        addView(surface, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
     }
     private val label = TextView(context).apply {
         tag = "native_peer_camera_status"
@@ -38,7 +49,7 @@ internal class PeerPhoneCameraPanel(context: Context, private val observer: Voic
         visibility = View.GONE
         addView(button)
         addView(label)
-        addView(surface, LinearLayout.LayoutParams(-1, (220 * resources.displayMetrics.density).toInt()))
+        addView(stage, LinearLayout.LayoutParams(-1, (220 * resources.displayMetrics.density).toInt()))
     }
     private var owner: VoiceCallService.LocalBinder? = null
     private var callId: String? = null
@@ -46,6 +57,7 @@ internal class PeerPhoneCameraPanel(context: Context, private val observer: Voic
     private var requested = false
     private var initialized = false
     private var generation = 0L
+    val isWatching: Boolean get() = requested
     private var timer: Runnable? = null
 
     fun bind(nextOwner: VoiceCallService.LocalBinder?, id: String?) {
@@ -60,15 +72,18 @@ internal class PeerPhoneCameraPanel(context: Context, private val observer: Voic
         requested = true
         recovery.reset()
         button.text = "关闭对方画面"
+        onWatchChanged()
         begin()
     }
 
     fun stop() {
+        val wasRequested = requested
         requested = false
         endAttempt()
         button.text = "只看对方"
         label.text = ""
         label.visibility = View.GONE
+        if (wasRequested) onWatchChanged()
     }
 
     private fun begin() {
@@ -86,6 +101,7 @@ internal class PeerPhoneCameraPanel(context: Context, private val observer: Voic
             })
             initialized = true
             surface.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
+            stage.visibility = View.VISIBLE
             surface.visibility = View.VISIBLE
             // The display can be below the fold, especially with the Pocket preview open.
             surface.post {
@@ -171,6 +187,7 @@ internal class PeerPhoneCameraPanel(context: Context, private val observer: Voic
             initialized = false
         }
         surface.visibility = View.GONE
+        stage.visibility = View.GONE
     }
 
     private fun show(message: String) {

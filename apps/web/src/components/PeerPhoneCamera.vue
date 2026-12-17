@@ -26,6 +26,7 @@ function clearTimeoutOnce() {
 function closeReader() {
   const previous = reader;
   reader = null;
+  store.setViewingPeerPhoneCamera(false);
   clearTimeoutOnce();
   if (frameWatch !== null) clearInterval(frameWatch);
   frameWatch = null;
@@ -75,6 +76,8 @@ function startReading() {
   }, fail);
   if (!current) return;
   reader = current;
+  store.setViewingPeerPhoneCamera(true);
+  if (reader !== current) return; // Weak-network state may synchronously close the reader.
   status.value = "等对方开启视频…";
   opened.value = true;
   timeout = setTimeout(fail, 35_000);
@@ -151,7 +154,7 @@ watch([localVideo, localStream], ([element, stream]) => {
   if (stream) void element.play().catch(() => {});
 }, { flush: "post" });
 watch([() => store.activeCall?.id, () => store.activeCall?.mode, () => store.isInActiveCall,
-  () => store.currentDeviceId, () => store.peerRole], closeVideo, { flush: "sync" });
+  () => store.currentDeviceId, () => store.peerRole, () => store.hasActiveMediaConsent], closeVideo, { flush: "sync" });
 watch(() => store.networkAdaptationLevel, (level) => {
   if (level === "normal" || (!reader && !publisher)) return;
   closeVideo();

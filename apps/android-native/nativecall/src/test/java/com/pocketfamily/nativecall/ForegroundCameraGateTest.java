@@ -47,6 +47,27 @@ public final class ForegroundCameraGateTest {
         }
     }
 
+    @Test public void interruptedCameraRetryUsesOnlyTheOriginalForegroundConsent() {
+        try (var gate = new ForegroundCameraGate()) {
+            gate.update("call-a", true);
+            var first = gate.request();
+            var closes = new AtomicInteger();
+            assertTrue(gate.permissionResult(first, true));
+            assertTrue(gate.begin(first));
+            assertTrue(gate.attach(first, true, closes::incrementAndGet));
+            assertTrue(gate.retry(first));
+            assertEquals(1, closes.get());
+            assertFalse(gate.retry(first)); // Already retired.
+            assertTrue(gate.begin(first));
+            assertTrue(gate.attach(first, true, closes::incrementAndGet));
+            assertTrue(gate.retry(first));
+            gate.update("call-b", true);
+            assertFalse(gate.begin(first));
+            assertNotNull(gate.request());
+            assertEquals(2, closes.get());
+        }
+    }
+
     @Test public void cameraPermissionRevocationAndCallReplacementNeverLeakCapture() {
         var gate = new ForegroundCameraGate();
         gate.update("call-a", true);

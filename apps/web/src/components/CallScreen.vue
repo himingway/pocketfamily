@@ -27,7 +27,6 @@ const isPortrait = ref(
   typeof window !== "undefined" ? window.innerHeight >= window.innerWidth : true,
 );
 
-const callMode = computed(() => store.activeCall?.mode ?? "voice");
 const peerName = computed(() => (store.peerRole === "dad" ? "父亲" : "家里"));
 
 const formattedClock = computed(() => {
@@ -242,11 +241,10 @@ onBeforeUnmount(() => {
         <p class="text-xl font-semibold">{{ peerName }}</p>
         <p class="text-sm text-neutral-400 mt-1.5">
           <template v-if="store.localPocket4InCall && !store.presence.pocket4Online">
-            外置镜头暂未推流 · 语音已接通
+            外置镜头暂未推流 · {{ store.voiceConnectionLabel }}
           </template>
           <template v-else-if="store.localPocket4InCall">正在连接 Pocket 4 高清画面...</template>
-          <template v-else-if="callMode === 'voice' && !store.cameraEnabled">语音通话中 · 清晰低延迟</template>
-          <template v-else>对方暂未开启摄像头 · 语音正常</template>
+          <template v-else>{{ store.voiceConnectionLabel }}</template>
         </p>
       </div>
 
@@ -318,7 +316,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Gentle Floating Notices (Autoplay / Weak Network / Reconnecting) -->
-      <div class="absolute bottom-32 inset-x-4 z-20 flex flex-col items-center gap-2 pointer-events-none">
+      <div class="absolute top-28 inset-x-4 z-30 flex flex-col items-center gap-2 pointer-events-none">
         <button
           v-if="store.autoplayBlocked"
           type="button"
@@ -327,6 +325,17 @@ onBeforeUnmount(() => {
           @click="store.unlockAudioPlayback()"
         >
           浏览器限制了声音播放 · 点击恢复通话声音
+        </button>
+
+        <button v-if="store.voiceSendFailed" type="button" data-testid="retry-voice-uplink"
+          class="pointer-events-auto px-4 py-2 rounded-full text-xs bg-red-500/90 text-white"
+          @click="store.retryVoiceLeg('publish')">
+          对方可能听不见你 · 重试发送语音
+        </button>
+        <button v-if="store.voiceReceiveFailed" type="button" data-testid="retry-voice-downlink"
+          class="pointer-events-auto px-4 py-2 rounded-full text-xs bg-red-500/90 text-white"
+          @click="store.retryVoiceLeg('peer')">
+          暂时收不到对方语音 · 重试接收
         </button>
 
         <div
@@ -389,6 +398,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             data-testid="call-camera-btn"
+            v-if="!store.peerVoiceOnly || store.cameraEnabled"
             title="旧版网页镜头；与安卓互看时请使用开启视频"
             :disabled="store.phoneCameraBusy"
             class="flex flex-col items-center gap-1 min-w-12 disabled:opacity-45"

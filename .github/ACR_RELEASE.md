@@ -36,13 +36,17 @@ commits automatically without credentials, retaining artifacts, or publishing.
 In **Actions → Build or publish PocketFamily to private ACR → Run workflow**,
 select **main**. The default **publish = false** builds the two-platform OCI
 image and smoke tests the same image (including the real packaged API and PWA)
-for Linux amd64 and arm64 without evaluating ACR secrets or reaching ACR; it
-does not retain the image on GitHub.
+for Linux amd64 and arm64. Both receive a nondefault internal `PORT` and
+must become healthy using the packaged Docker healthcheck. The dry run does
+not evaluate ACR secrets or reach ACR and does not retain the image on GitHub.
 
 Only after reviewing the dry run and the settings above, run it again with
 **publish = true** and deliberately approve the protected job. It rebuilds the
-exact selected commit and repeats the same tests. Only its final authenticated
-step sees the four environment secrets. It pushes the tested image under
+exact selected commit and repeats the same tests. The credential-scope and
+protected-environment precheck must pass before the unprivileged candidate
+build starts. The protected job then rebuilds and verifies the same commit;
+only its final authenticated step sees the four environment secrets. It
+pushes the tested image under
 `sha-<full-commit-sha>`, refuses to overwrite an existing different digest,
 and checks both the remote tag and direct digest resolve to that exact image.
 The log and summary expose the tag and digest, not the destination identity.

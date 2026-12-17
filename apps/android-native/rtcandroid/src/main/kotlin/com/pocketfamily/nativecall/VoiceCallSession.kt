@@ -22,14 +22,21 @@ class VoiceCallSession(
     private val listener: Listener,
 ) : AutoCloseable {
     enum class Screen {
-        OFFLINE, IDLE, DIALING, INCOMING, OUTGOING, CONNECTING, IN_CALL,
-        RECEIVE_FAILED, SEND_FAILED, MEDIA_FAILED, ENDING, AUTH_UNAVAILABLE, CLOSED;
+        OFFLINE, IDLE, DIALING, INCOMING, INCOMING_AUDIO_ONLY, INCOMING_OFFLINE, OUTGOING, RECOVERABLE, RECOVERABLE_OFFLINE,
+        CONNECTING, IN_CALL, RECONNECTING, RECEIVE_FAILED, SEND_FAILED, MEDIA_FAILED, ENDING, AUTH_UNAVAILABLE, CLOSED;
 
         // A failed receiver does not stop the independent microphone sender.
-        fun canMute(): Boolean = this == CONNECTING || this == IN_CALL ||
+        fun canMute(): Boolean = this == CONNECTING || this == IN_CALL || this == RECONNECTING ||
             this == RECEIVE_FAILED || this == SEND_FAILED || this == MEDIA_FAILED
 
-        fun hasVoiceOutput(): Boolean = this == IN_CALL || this == SEND_FAILED
+        fun isIncoming(): Boolean = this == INCOMING || this == INCOMING_AUDIO_ONLY
+
+        fun canConsent(): Boolean = isIncoming() || this == RECOVERABLE
+
+        fun canEnd(): Boolean = canMute() || canConsent() || this == RECOVERABLE_OFFLINE ||
+            this == INCOMING_OFFLINE || this == OUTGOING || this == DIALING
+
+        fun hasVoiceOutput(): Boolean = this == IN_CALL || this == SEND_FAILED || this == RECONNECTING
 
         companion object {
             @JvmStatic fun forMedia(send: CallMediaController.State, receive: CallMediaController.State,
@@ -48,7 +55,7 @@ class VoiceCallSession(
             }
         }
     }
-    fun interface Listener { fun changed(screen: Screen, muted: Boolean, incomingCallId: String?) }
+    fun interface Listener { fun changed(screen: Screen, muted: Boolean, actionCallId: String?) }
 
     private val connectivity = context.applicationContext.getSystemService(ConnectivityManager::class.java)
     private val journal = VoiceEndJournal(context.applicationContext.noBackupFilesDir,
@@ -62,6 +69,8 @@ class VoiceCallSession(
     private val socket: SignalingSocket
     private var factory: PeerConnectionFactory? = null
     private var online = false
+    private var authorityReady = false
+    private var attemptCapability = false
     private var closed = false
     private var terminal = false
     @Volatile private var closing = false
@@ -71,8 +80,10 @@ class VoiceCallSession(
     private var serverCallId: String? = null
     private var pendingEndSend: CompletableFuture<Boolean>? = null
     private var ringIncoming = false
-    private var outboundPending = false
-    private var outboundSequence = 0L
+    private var activePhase = false
+    private var nonVoiceMode = false
+    private var outbound: OutboundCallAttempt? = null
+    private var outboundOn = 0L
     private var mediaSequence = 0L
     private var sendRetries = 0
     private var recvRetries = 0
@@ -161,38 +172,45 @@ class VoiceCallSession(
 
     fun startVoice() {
         actor.execute {
-            if (closed || terminal || !online || outboundPending || serverCallId != null) return@execute
-            outboundPending = true
-            val sequence = ++outboundSequence
+            if (!active() || !authorityReady || outbound != null || serverCallId != null) return@execute
+            val attempt = OutboundCallAttempt()
+            outbound = attempt
+            outboundOn = signalingSequence
             emit(Screen.DIALING)
-            socket.send(SignalingSocket.Command.INITIATE_VOICE, null, false).thenAccept { sent ->
-                if (active() && sequence == outboundSequence && !sent) {
-                    outboundPending = false
+            socket.send(SignalingSocket.Command.INITIATE_VOICE, null, false, attempt.id).thenAccept { sent ->
+                if (active() && outbound === attempt && !sent) {
+                    outbound = null
+                    if (attempt.cancelled) journal.confirmed()
                     render()
                 }
             }
             actor.schedule(Runnable {
-                if (active() && sequence == outboundSequence && outboundPending) {
-                    outboundPending = false
-                    render()
-                }
+                if (active() && outbound === attempt && !attempt.cancelled) cancelUnbound(attempt)
             }, 12, TimeUnit.SECONDS)
         }
     }
 
     fun accept(expectedCallId: String) {
         actor.execute {
-            val id = ringId
-            if (!active() || !online || id != expectedCallId || !ringIncoming || id == pendingEnd?.id) {
-                if (active()) render()
-                return@execute
-            }
-            approvedId = id
-            approvedMuted = false
-            socket.send(SignalingSocket.Command.ACCEPT, id, false).thenAccept { sent ->
-                if (!sent && id == approvedId) {
-                    approvedId = null
-                    render()
+            val id = serverCallId
+            if (!active() || !authorityReady || id == null || id != expectedCallId || id == pendingEnd?.id) return@execute
+            if (activePhase && media.activeCallId() == null && id != approvedId) {
+                // A process restart is not consent. Only an explicit resume can re-open media.
+                approvedId = id
+                // The previous process may have muted locally while disconnected. A new process
+                // can't assume the server knows that, so require a second gesture to unmute.
+                approvedMuted = true
+                startMedia(id)
+                socket.send(SignalingSocket.Command.SET_MUTED, id, true)
+                render()
+            } else if (id == ringId && ringIncoming) {
+                approvedId = id
+                approvedMuted = false
+                socket.send(SignalingSocket.Command.ACCEPT, id, false).thenAccept { sent ->
+                    if (!sent && id == approvedId) {
+                        approvedId = null
+                        render()
+                    }
                 }
             }
         }
@@ -204,25 +222,45 @@ class VoiceCallSession(
             if (closed || terminal) return@execute
             val id = serverCallId
             if (expectedCallId != null && expectedCallId != id) return@execute
-            if (id == null) {
-                outboundPending = false
-                outboundSequence++
+            if (id == null) outbound?.let(::cancelUnbound)
+            else {
+                endKnown(id)
                 render()
-                return@execute
             }
-            if (pendingEnd?.id == id) return@execute
-            pendingEnd = PendingCallEnd(id, endCommand())
-            stopMedia()
-            journal.remember(id, System.currentTimeMillis())
-            outboundPending = false
-            approvedId = null
-            sendEndIfDue(id, ringId != null)
-            render()
         }
     }
 
+    private fun endKnown(id: String) {
+        if (pendingEnd?.id == id) return
+        pendingEnd = PendingCallEnd(id, endCommand())
+        approvedId = null
+        stopMedia()
+        journal.remember(id, System.currentTimeMillis())
+        sendEndIfDue(id, ringId != null)
+    }
+
+    private fun cancelUnbound(attempt: OutboundCallAttempt) {
+        if (outbound !== attempt || attempt.cancelled) return
+        attempt.cancel()
+        if (attemptCapability) {
+            journal.rememberAttempt(attempt.id, System.currentTimeMillis())
+            sendCancelIfDue()
+        } else {
+            // Legacy server cannot correlate attempts. Withhold approval and show a late ring
+            // with a normal end action, never assume it's safe to end an unrelated call.
+            outbound = null
+        }
+        render()
+    }
+
+    private fun sendCancelIfDue() {
+        val attempt = outbound ?: return
+        if (authorityReady && attemptCapability && attempt.cancelIfDue(signalingSequence))
+            socket.send(SignalingSocket.Command.CANCEL_ATTEMPT, null, false, attempt.id)
+    }
+
     private fun sendEndIfDue(id: String, ringing: Boolean) {
-        val command = pendingEnd?.takeIfDue(id, ringing, online, signalingSequence) ?: return
+        val command = pendingEnd?.takeIfDue(id, ringing, authorityReady, signalingSequence) ?: return
         pendingEndSend = socket.send(command, id, false).toCompletableFuture()
     }
 
@@ -247,6 +285,7 @@ class VoiceCallSession(
         if (closed) return
         val wasOnline = online
         online = state == SignalingSocket.State.ONLINE
+        if (!online) authorityReady = false
         if (online) signalingSequence++
         when (state) {
             SignalingSocket.State.AUTH_UNAVAILABLE, SignalingSocket.State.REPLACED, SignalingSocket.State.REVOKED -> {
@@ -263,40 +302,71 @@ class VoiceCallSession(
             val sequence = ++signalingSequence
             actor.schedule(Runnable {
                 if (active() && !online && sequence == signalingSequence && lost == media.activeCallId()) {
-                    stopMedia()
+                    // Signaling can disappear while RTP still flows. Bound capture when an
+                    // authoritative connection really cannot be reestablished.
+                    endKnown(lost)
                     render()
                 }
-            }, 15, TimeUnit.SECONDS)
+            }, CONTROL_GRACE_SECONDS, TimeUnit.SECONDS)
         }
-        render()
+        if (!online) render() // Do not reenable controls before the authoritative snapshot.
     }
 
     private fun fromServer(event: JSONObject) {
         if (!active()) return
         when (event.optString("type")) {
             "presence:sync" -> {
-                val snapshot = event.optJSONObject("presence")
-                if (snapshot != null && snapshot.has("activeCall")) update(snapshot.optJSONObject("activeCall"))
+                val snapshot = event.optJSONObject("presence") ?: return
+                if (!snapshot.has("activeCall")) return
+                val firstOnSocket = !authorityReady
+                authorityReady = true
+                attemptCapability = snapshot.optJSONObject("capabilities")?.optBoolean("callAttemptId") == true
+                update(snapshot.optJSONObject("activeCall"))
+                if (firstOnSocket) {
+                    val id = media.activeCallId()
+                    if (id != null && id == approvedId)
+                        socket.send(SignalingSocket.Command.SET_MUTED, id, approvedMuted)
+                }
+                sendCancelIfDue()
             }
-            "call:state" -> if (event.has("call")) update(event.optJSONObject("call"))
+            "call:state" -> if (authorityReady && event.has("call")) update(event.optJSONObject("call"))
             "call:ended" -> {
-                val ended = event.optJSONObject("call")
-                if (ended != null && ended.optString("id") == serverCallId) update(null)
+                val ended = event.optJSONObject("call") ?: return
+                val matched = outbound?.matches(wireAttempt(ended)) == true
+                if (matched) outbound = null
+                if (ended.optString("id") == serverCallId) update(null)
+                else if (matched) {
+                    if (pendingEnd == null) journal.confirmed()
+                    render()
+                }
             }
-            "error" -> if (outboundPending) {
-                outboundPending = false
+            "call:attempt_cancelled" -> {
+                val attempt = outbound
+                if (attempt?.cancelled == true && attempt.matches(wireAttempt(event))) {
+                    outbound = null
+                    if (pendingEnd == null) journal.confirmed()
+                    render()
+                }
+            }
+            "error" -> if (outbound?.cancelled == false) {
+                outbound = null
                 render()
             }
         }
     }
 
+    private fun wireAttempt(value: JSONObject): String? =
+        value.optString("attemptId").takeIf { OutboundCallAttempt.validId(it) }
+
     private fun update(call: JSONObject?) {
         if (call == null || call.optString("status") == "ended") {
             if (call != null && call.optString("id") != serverCallId) return
             journal.restore(null, System.currentTimeMillis())
-            journal.confirmed()
+            if (outbound?.cancelled != true) journal.confirmed()
             serverCallId = null
             ringId = null
+            activePhase = false
+            nonVoiceMode = false
             approvedId = null
             pendingEnd = null
             pendingEndSend = null
@@ -306,13 +376,14 @@ class VoiceCallSession(
         }
         val id = call.optString("id")
         val phase = call.optString("status")
-        if (!idPattern.matches(id)) return
+        val isActive = phase == "active" || phase == "connecting" || phase == "reconnecting"
+        if (!idPattern.matches(id) || (!isActive && phase != "ringing")) return
         val isDad = pairing.role == RtcWire.Role.DAD
         val mine = if (isDad) "dad" else "home"
         val other = if (isDad) "home" else "dad"
-        val outbound = mine == call.optString("callerRole") && other == call.optString("calleeRole")
+        val isCaller = mine == call.optString("callerRole") && other == call.optString("calleeRole")
         val inbound = mine == call.optString("calleeRole") && other == call.optString("callerRole")
-        if (!inbound && !outbound) return
+        if (!inbound && !isCaller) return
         if (serverCallId != null && id != serverCallId) {
             stopMedia()
             journal.confirmed()
@@ -321,49 +392,42 @@ class VoiceCallSession(
             pendingEndSend = null
         }
         serverCallId = id
-        ringId = null
-        if (journal.restore(id, System.currentTimeMillis())) {
-            pendingEnd = PendingCallEnd(id, when {
-                phase != "ringing" -> SignalingSocket.Command.HANGUP
-                inbound -> SignalingSocket.Command.REJECT
-                else -> SignalingSocket.Command.CANCEL
-            })
+        activePhase = isActive
+        nonVoiceMode = call.optString("mode") != "voice"
+        ringId = id.takeIf { phase == "ringing" }
+        ringIncoming = inbound
+        val serverAttempt = if (isCaller) wireAttempt(call) else null
+        val attempt = outbound
+        val restored = journal.restore(id, System.currentTimeMillis(), serverAttempt)
+        val cancelled = attempt?.cancelled == true && attempt.matches(serverAttempt)
+        if ((restored || cancelled) && pendingEnd?.id != id) {
+            pendingEnd = PendingCallEnd(id, endCommand())
         }
         if (id == pendingEnd?.id) {
             // Only reconcile against the authoritative call in this authenticated socket.
-            // Never restart capture for a locally ended call, even if the old send was queued.
-            when (phase) {
-                "ringing" -> sendEndIfDue(id, true)
-                "active", "connecting", "reconnecting" -> sendEndIfDue(id, false)
-            }
+            sendEndIfDue(id, ringId != null)
             render()
             return
         }
-        if (call.optString("mode") != "voice") {
-            stopMedia()
-            approvedId = null
-            render()
-            return
-        }
-
-        if (outbound && outboundPending) {
-            outboundPending = false
+        if (isCaller && attempt?.approves(serverAttempt, !attemptCapability && !nonVoiceMode &&
+                phase == "ringing" && outboundOn == signalingSequence) == true) {
+            outbound = null
             approvedId = id
             approvedMuted = false
         }
-        if (phase == "ringing") {
-            ringId = id
-            ringIncoming = inbound
-        } else if (id == approvedId && (phase == "active" || phase == "connecting" || phase == "reconnecting") &&
-            id != media.activeCallId()) {
-            media.start(id, approvedMuted)
-            sendRetries = 0
-            recvRetries = 0
-            sendStable = 0
-            recvStable = 0
-            tick(id, ++mediaSequence, SystemClock.elapsedRealtime())
-        }
+        // Audio transport is shared across modes. Even a legacy non-voice invite can
+        // be answered for audio; all use of a camera still needs a separate gesture.
+        if (isActive && id == approvedId && id != media.activeCallId()) startMedia(id)
         render()
+    }
+
+    private fun startMedia(id: String) {
+        media.start(id, approvedMuted)
+        sendRetries = 0
+        recvRetries = 0
+        sendStable = 0
+        recvStable = 0
+        tick(id, ++mediaSequence, SystemClock.elapsedRealtime())
     }
 
     private fun tick(id: String, sequence: Long, startedAt: Long) {
@@ -408,7 +472,8 @@ class VoiceCallSession(
 
     private fun active() = !closed && !terminal && !closing
     private fun emit(screen: Screen) = listener.changed(
-        screen, media.isMuted(), if (screen == Screen.INCOMING) ringId else null,
+        screen, media.isMuted(),
+        if (screen.canConsent() || screen == Screen.INCOMING_OFFLINE) serverCallId else null,
     )
 
     private fun render() {
@@ -423,12 +488,22 @@ class VoiceCallSession(
         if (media.activeCallId() != null) {
             val send = media.state(CallMediaController.Leg.WHIP_SEND)
             val receive = media.state(CallMediaController.Leg.WHEP_PEER)
-            emit(Screen.forMedia(send, receive, sendRetries, recvRetries))
+            emit(if (authorityReady) Screen.forMedia(send, receive, sendRetries, recvRetries)
+                else Screen.RECONNECTING)
         } else when {
             pendingEnd != null -> emit(Screen.ENDING)
-            ringId != null -> emit(if (ringIncoming) Screen.INCOMING else Screen.OUTGOING)
-            outboundPending -> emit(Screen.DIALING)
-            else -> emit(if (online) Screen.IDLE else Screen.OFFLINE)
+            // The cached exact ring may be declined locally, but never answered or sounded
+            // until an authoritative snapshot confirms that it is still the current ring.
+            ringId != null && ringIncoming && !authorityReady -> emit(Screen.INCOMING_OFFLINE)
+            ringId != null -> emit(when {
+                !ringIncoming -> Screen.OUTGOING
+                nonVoiceMode -> Screen.INCOMING_AUDIO_ONLY
+                else -> Screen.INCOMING
+            })
+            serverCallId != null && activePhase -> emit(if (authorityReady) Screen.RECOVERABLE else Screen.RECOVERABLE_OFFLINE)
+            outbound?.cancelled == true -> emit(Screen.ENDING)
+            outbound != null -> emit(Screen.DIALING)
+            else -> emit(if (authorityReady) Screen.IDLE else Screen.OFFLINE)
         }
     }
 
@@ -449,11 +524,23 @@ class VoiceCallSession(
             val ending = pendingEnd
             val pending = pendingEndSend
             when {
-                id != null && id == approvedId && ending == null -> socket.closeWithFinalCommand(endCommand(), id)
+                terminal -> socket.close()
+                id != null && id == approvedId && ending == null -> {
+                    journal.remember(id, System.currentTimeMillis())
+                    socket.closeWithFinalCommand(endCommand(), id)
+                }
                 ending != null && ending.id == id && pending != null && !pending.getNow(false) ->
                     // A queued end() may not have reached the socket actor before close().
                     socket.closeWithFinalCommand(ending.command, id)
                 pending != null -> socket.closeAfterQueuedMessages()
+                outbound != null && attemptCapability -> {
+                    val attempt = requireNotNull(outbound)
+                    if (!attempt.cancelled) {
+                        attempt.cancel()
+                        journal.rememberAttempt(attempt.id, System.currentTimeMillis())
+                    }
+                    socket.closeWithFinalCommand(SignalingSocket.Command.CANCEL_ATTEMPT, null, attempt.id)
+                }
                 else -> socket.close()
             }
             factory?.dispose()
@@ -464,6 +551,7 @@ class VoiceCallSession(
 
     private companion object {
         const val RETRY_LIMIT = 3
+        const val CONTROL_GRACE_SECONDS = 90L
         val idPattern = Regex("[A-Za-z0-9_-]{1,128}")
     }
 }

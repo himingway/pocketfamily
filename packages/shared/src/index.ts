@@ -215,6 +215,8 @@ export interface CallMediaFlags {
 
 export interface CallSessionSnapshot {
   id: string;
+  /** Echoed only to the device that initiated this call. */
+  attemptId?: string;
   mode: CallMode;
   status: Exclude<CallStatus, "idle" | "outgoing_ringing" | "incoming_ringing"> | "ringing";
   callerRole: MemberRole;
@@ -231,6 +233,9 @@ export interface PresenceSnapshot {
   homeOnline: boolean;
   pocket4Online: boolean;
   pocket4ReadySince: number | null;
+  dadVoiceOnly?: boolean;
+  homeVoiceOnly?: boolean;
+  capabilities?: { callAttemptId: true };
   activeCall: CallSessionSnapshot | null;
   serverTime: number;
 }
@@ -264,10 +269,11 @@ export type PushEventType =
 
 export type ClientWsMessage =
   | { type: "ping"; ts: number }
-  | { type: "call:initiate"; mode: CallMode }
+  | { type: "call:initiate"; mode: CallMode; attemptId?: string }
   | { type: "call:accept"; callId: string }
   | { type: "call:reject"; callId: string }
   | { type: "call:cancel"; callId: string }
+  | { type: "call:cancel_attempt"; attemptId: string }
   | { type: "call:hangup"; callId: string }
   | { type: "call:switch_mode"; callId: string; mode: CallMode }
   | { type: "call:media_state"; callId: string; audioMuted?: boolean; videoEnabled?: boolean };
@@ -277,6 +283,7 @@ export type ServerWsMessage =
   | { type: "presence:sync"; presence: PresenceSnapshot }
   | { type: "call:state"; call: CallSessionSnapshot | null }
   | { type: "call:ended"; call: CallSessionSnapshot }
+  | { type: "call:attempt_cancelled"; attemptId: string }
   | { type: "session:replaced"; reason: string }
   | { type: "error"; code: string; message: string };
 

@@ -5,6 +5,19 @@ cd "$(git rev-parse --show-toplevel)"
 base="$PWD/apps/android-native/ci"
 profile="${PF_TEST_PROFILE:-baseline}"
 camera_mode="$profile"
+camera_track_budget="${PF_CAMERA_TRACK_BUDGET:-qualified}"
+progress() {
+  if [[ -n "${PF_CI_PROGRESS_FILE:-}" ]]; then
+    printf '%s\n' "$1" >"$PF_CI_PROGRESS_FILE"
+  fi
+}
+progress fixture-plan
+case "$profile" in baseline|hevc|handoff|camera|camera-direct|voice-startup|watch-only) ;;
+  *) echo 'Unknown fixture profile.' >&2; exit 2 ;;
+esac
+case "$camera_track_budget" in qualified|mediamtx-default) ;;
+  *) echo 'Unknown camera track-gather budget.' >&2; exit 2 ;;
+esac
 case "$profile" in camera-direct) profile=camera;; esac
 scratch=$(mktemp -d "${RUNNER_TEMP:?}/pocketfamily-stack.XXXXXX")
 pids=()
@@ -37,6 +50,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
+progress fixture-archive
 archive="$scratch/mediamtx.tar.gz"
 curl --fail --location --silent --show-error --retry 3   https://github.com/bluenviron/mediamtx/releases/download/v1.22.1/mediamtx_v1.22.1_linux_amd64.tar.gz   --output "$archive"
 echo "654fefeaefacec7af6b439ab918cddef24189111a50a6df23ee29aa0c0c31d13  $archive" | sha256sum -c -
@@ -44,7 +58,8 @@ tar -xzf "$archive" -C "$scratch" mediamtx
 mtx_config="$base/mediamtx.yml"
 if [[ "$profile" == "camera" ]]; then
   mtx_config="$scratch/mediamtx.yml"
-  sed 's/^logLevel: warn$/logLevel: info/' "$base/mediamtx.yml" >"$mtx_config"
+  sed -E '/^[[:space:]]*webrtcTrackGatherTimeout:/d; s/^logLevel: warn$/logLevel: info/' \
+    "$base/mediamtx.yml" >"$mtx_config"
   case "$camera_mode" in
     camera-direct)
       fixture_host=$(hostname -I | awk '{print $1}')
@@ -54,9 +69,14 @@ if [[ "$profile" == "camera" ]]; then
       sed -i 's/^webrtcLocalUDPAddress:.*$/webrtcLocalUDPAddress: 127.0.0.1:18189/' "$mtx_config"
       ;;
   esac
-  # The optional phone-camera service is qualified with this track wait budget.
-  printf '\nwebrtcTrackGatherTimeout: 12s\n' >>"$mtx_config"
+  # The ordinary CI gate qualifies Camera2 with a 12s track wait. The opt-in
+  # diagnostic omits the setting so the pinned MediaMTX's native 2s default
+  # is exercised; it still has to pass the full camera assertions.
+  if [[ "$camera_track_budget" == qualified ]]; then
+    printf '\nwebrtcTrackGatherTimeout: 12s\n' >>"$mtx_config"
+  fi
 fi
+progress fixture-media-server
 "$scratch/mediamtx" "$mtx_config" >"$scratch/mtx.log" 2>&1 &
 pids+=("$!")
 port_ready() {
@@ -74,6 +94,7 @@ fi
 
 # Disposable generated video (no real Pocket or family media). It stays publishing
 # while viewers come and go; the separate call hangup must not stop it.
+progress fixture-pocket-source
 if [[ "$profile" == "hevc" ]]; then
   video_codec=H265
   encoder=(-c:v libx265 -profile:v main -preset ultrafast -tune zerolatency
@@ -106,6 +127,7 @@ fi
 
 dad_voice_pid=""
 if [[ "$profile" == "handoff" ]]; then
+  progress fixture-voice-source
   # Media peer runs outside the emulator, so it doesn't follow its radio handoff.
   ffmpeg -hide_banner -loglevel error -nostdin -re -f lavfi -i 'sine=frequency=440:sample_rate=48000' \
     -vn -c:a libopus -ar 48000 -ac 1 -rtsp_transport tcp -f rtsp \
@@ -121,6 +143,7 @@ if [[ "$profile" == "handoff" ]]; then
     jq -e '.ready == true and (.tracks | index("Opus") != null)' >/dev/null
 fi
 
+progress fixture-signaling-server
 admin_secret=$(openssl rand -hex 24)
 jwt_secret=$(openssl rand -hex 32)
 echo "::add-mask::$admin_secret"
@@ -145,6 +168,7 @@ invite() {
   curl --fail --silent --show-error --max-time 5     -H "x-admin-secret: $admin_secret" -H 'content-type: application/json'     --data "{\"role\":\"$1\",\"ttlSec\":600}" http://127.0.0.1:13000/api/admin/invites |
     jq -er '.code | select(type=="string" and length>=4)'
 }
+progress fixture-invites
 dad=$(invite dad)
 home=$(invite home)
 app_dad=$(invite dad)
@@ -152,6 +176,19 @@ app_home=$(invite home)
 handoff_dad=$(invite dad)
 handoff_home=$(invite home)
 video_home=$(invite home)
+lifecycle_args=()
+if [[ "$profile" == voice-startup ]]; then
+  # Pairing invites are single-use. Give the independent lifecycle test
+  # fresh credentials instead of reusing the original screen-off test's.
+  lifecycle_dad=$(invite dad)
+  lifecycle_home=$(invite home)
+  echo "::add-mask::$lifecycle_dad"
+  echo "::add-mask::$lifecycle_home"
+  lifecycle_args=(
+    "-Pandroid.testInstrumentationRunnerArguments.pfStackLifecycleDad=$lifecycle_dad"
+    "-Pandroid.testInstrumentationRunnerArguments.pfStackLifecycleHome=$lifecycle_home"
+  )
+fi
 echo "::add-mask::$video_home"
 echo "::add-mask::$handoff_dad"
 echo "::add-mask::$handoff_home"
@@ -160,6 +197,7 @@ echo "::add-mask::$app_home"
 echo "::add-mask::$dad"
 echo "::add-mask::$home"
 
+progress fixture-loopback-tls
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$scratch/ca.key" -out "$scratch/ca.crt"   -subj '/CN=PocketFamily Emulator Fixture CA' -addext 'basicConstraints=critical,CA:TRUE'   -addext 'keyUsage=critical,keyCertSign,cRLSign' >"$scratch/openssl.log" 2>&1
 openssl req -new -newkey rsa:2048 -nodes -keyout "$scratch/tls.key" -out "$scratch/tls.csr"   -subj '/CN=127.0.0.1' >>"$scratch/openssl.log" 2>&1
 printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' >"$scratch/tls.ext"
@@ -173,6 +211,7 @@ done
 curl --cacert "$scratch/ca.crt" -fsS --max-time 3 https://127.0.0.1:18443/api/health >/dev/null
 adb reverse tcp:18443 tcp:18443 >/dev/null
 
+progress fixture-network-bridge
 fault_key=$(openssl rand -hex 24)
 echo "::add-mask::$fault_key"
 PF_EMULATOR_NET_KEY="$fault_key" PF_BROWSER_CAMERA_STAMP="$scratch/browser-camera-ready" PF_DIRECT_MEDIA="$([[ "$camera_mode" == camera-direct ]] && echo 1 || echo 0)" node "$base/udp-impairment.mjs" "$scratch/tls.crt" "$scratch/tls.key" "${watch_args[@]}" >"$scratch/net.log" 2>&1 &
@@ -199,6 +238,7 @@ XML
 handoff_class='com.pocketfamily.nativecall.ScreenOffVoiceTest#nativeCallSurvivesEmulatorWifiToCellularAndBack'
 watch_class='com.pocketfamily.nativecall.PocketWatchTest'
 screen_class='com.pocketfamily.nativecall.ScreenOffVoiceTest#activeNativeCallKeepsSendingRtpWithScreenOffAndStopsOnRemoteHangup'
+voice_lifecycle_class='com.pocketfamily.nativecall.ScreenOffVoiceTest#voiceCallLifecycleRecoversACommandAndControlPlaneInterruption'
 case "$profile" in
   camera)
     tasks=(:app:connectedFixtureAndroidTest)
@@ -217,12 +257,12 @@ case "$profile" in
     ;;
   voice-startup)
     tasks=(:app:connectedFixtureAndroidTest)
-    filter=("-Pandroid.testInstrumentationRunnerArguments.class=$screen_class"
+    filter=("-Pandroid.testInstrumentationRunnerArguments.class=$screen_class,$voice_lifecycle_class"
             "-Pandroid.testInstrumentationRunnerArguments.pfStackLateVoicePublisher=true")
     ;;
   baseline)
     tasks=(:app:connectedFixtureAndroidTest :rtcandroid:connectedDebugAndroidTest)
-    filter=("-Pandroid.testInstrumentationRunnerArguments.notClass=$handoff_class,$watch_class")
+    filter=("-Pandroid.testInstrumentationRunnerArguments.notClass=$handoff_class,$watch_class,$voice_lifecycle_class")
     ;;
   handoff)
     tasks=(:app:connectedFixtureAndroidTest)
@@ -230,7 +270,7 @@ case "$profile" in
     ;;
   hevc)
     tasks=(:app:connectedFixtureAndroidTest :rtcandroid:connectedDebugAndroidTest)
-    filter=("-Pandroid.testInstrumentationRunnerArguments.notClass=$handoff_class,$watch_class")
+    filter=("-Pandroid.testInstrumentationRunnerArguments.notClass=$handoff_class,$watch_class,$voice_lifecycle_class")
     ;;
   *) echo 'Unknown fixture profile' >&2; exit 2;;
 esac
@@ -258,6 +298,7 @@ if [[ "$profile" == "camera" ]]; then
 fi
 browser_pid=""
 if [[ "$camera_mode" == "camera-direct" ]]; then
+  progress fixture-browser-launch
   PF_BROWSER_ICE_HOST="$fixture_host" PF_CHROMIUM="$(command -v google-chrome || command -v google-chrome-stable)" \
     timeout --kill-after=5 360 node "$base/native-camera-chromium.mjs" "$scratch/browser-camera-ready" \
     >"$scratch/browser-camera.log" 2>&1 &
@@ -273,8 +314,9 @@ if [[ "$camera_mode" == "camera-direct" ]]; then
     exit 1
   fi
 fi
+progress fixture-gradle-instrumentation
 apps/android-native/gradlew -p apps/android-native --no-daemon --continue --console plain \
-  "${tasks[@]}" "${filter[@]}" \
+  "${tasks[@]}" "${filter[@]}" "${lifecycle_args[@]}" \
   -Pandroid.testInstrumentationRunnerArguments.pfStackVideoHome="$video_home" \
   -Pandroid.testInstrumentationRunnerArguments.pfStackVideoCodec="$video_codec" \
   -Pandroid.testInstrumentationRunnerArguments.pfStackHandoffDad="$handoff_dad" \
@@ -288,9 +330,11 @@ apps/android-native/gradlew -p apps/android-native --no-daemon --continue --cons
   -Pandroid.testInstrumentationRunnerArguments.pfStackHome="$home" \
   -Pandroid.testInstrumentationRunnerArguments.pfStackFaultKey="$fault_key"
 if [[ -n "$browser_pid" ]]; then
+  progress fixture-browser-receive
   wait "$browser_pid" || { tail -n 30 "$scratch/browser-camera.log"; exit 1; }
   cat "$scratch/browser-camera.log"
 fi
+progress fixture-test-results
 python3 - "$profile" <<'PY'
 import sys
 from pathlib import Path
@@ -300,8 +344,11 @@ required = {
                    "decodesChangingPocketVideoAndDeletesOnlyItsWhepSession"),
     "app": ("activeNativeCallKeepsSendingRtpWithScreenOffAndStopsOnRemoteHangup",),
 }
-if sys.argv[1] in {"camera", "voice-startup"}:
+if sys.argv[1] == "camera":
     required = {"app": ("activeNativeCallKeepsSendingRtpWithScreenOffAndStopsOnRemoteHangup",)}
+if sys.argv[1] == "voice-startup":
+    required = {"app": ("activeNativeCallKeepsSendingRtpWithScreenOffAndStopsOnRemoteHangup",
+                        "voiceCallLifecycleRecoversACommandAndControlPlaneInterruption")}
 if sys.argv[1] == "watch-only":
     required = {"app": ("pairedHomeCanWatchLatePocketAndReopenWithoutCapturePermissions",)}
 if sys.argv[1] == "handoff":
@@ -313,6 +360,7 @@ for module, names in required.items():
                  if t.attrib.get("name") == name]
         assert len(cases) == 1 and not any(cases[0].find(k) is not None for k in ("failure","error","skipped")), f"{name} must run and pass"
 PY
+progress fixture-media-cleanup
 if [[ -n "$dad_voice_pid" ]]; then
   kill "$dad_voice_pid"
   wait "$dad_voice_pid" 2>/dev/null || true
