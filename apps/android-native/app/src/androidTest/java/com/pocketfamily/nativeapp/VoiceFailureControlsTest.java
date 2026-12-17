@@ -57,6 +57,15 @@ public final class VoiceFailureControlsTest {
         assertTrue(stopped.get());
     }
 
+    @Test public void cachedOfflineRingCanOnlyBeDeclined() {
+        var offline = Screen.INCOMING_OFFLINE;
+        assertTrue(offline.canEnd());
+        assertFalse(offline.canConsent());
+        assertFalse(offline.isIncoming()); // Do not ring on stale signaling.
+        assertFalse(offline.canMute());
+        assertFalse(offline.hasVoiceOutput());
+    }
+
     @Test public void directionalFailuresAreDistinctFromConnectedOrEnded() {
         var send = Screen.forMedia(FAILED, LIVE, 3, 0);
         assertEquals(Screen.SEND_FAILED, send);

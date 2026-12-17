@@ -44,6 +44,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.webrtc.DefaultVideoDecoderFactory;
 import org.webrtc.PeerConnectionFactory;
 import java.util.concurrent.TimeUnit;
@@ -329,10 +330,9 @@ public final class ScreenOffVoiceTest {
                 }
                 assertTrue(button(activity, "发起语音通话", true));
                 String id = remote.waitCall("ringing", null).getString("id");
-                assertTrue(get(remote.socket.send(SignalingSocket.Command.ACCEPT, id, false), 4));
-                remote.waitMediaPermission(id);
-
                 try {
+                    assertTrue(get(remote.socket.send(SignalingSocket.Command.ACCEPT, id, false), 4));
+                    remote.waitMediaPermission(id);
                     if (!handoff) {
                         if (delayedPeer) {
                             long releaseAt = SystemClock.elapsedRealtime() + 8000;
@@ -537,13 +537,33 @@ public final class ScreenOffVoiceTest {
     private static void exerciseStalePermissionAndOfflineEnd(Instrumentation instrumentation,
             ActivityScenario<MainActivity> activity, Member remote, AppSignalGate gate,
             NotificationManager notifications) throws Exception {
+        var owned = new AtomicReference<String>();
+        try {
+            stalePermissionAndOfflineEnd(instrumentation, activity, remote, gate, notifications, owned);
+        } catch (Exception | AssertionError failed) {
+            gate.resume();
+            try {
+                String id = owned.get();
+                if (id != null && get(remote.socket.send(SignalingSocket.Command.HANGUP, id, false), 4))
+                    remote.waitEnded(id);
+            } catch (Exception | AssertionError cleanup) {
+                failed.addSuppressed(cleanup);
+            }
+            throw failed;
+        }
+    }
+
+    private static void stalePermissionAndOfflineEnd(Instrumentation instrumentation,
+            ActivityScenario<MainActivity> activity, Member remote, AppSignalGate gate,
+            NotificationManager notifications, AtomicReference<String> owned) throws Exception {
         var ui = instrumentation.getUiAutomation();
         var info = ui.getServiceInfo();
         int oldFlags = info.flags;
         info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
         ui.setServiceInfo(info);
-        String ring = incoming(activity, remote);
+        String ring;
         try {
+            ring = incoming(activity, remote, owned);
             for (String permission : new String[]{Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS}) {
                 assertEquals(PackageManager.PERMISSION_DENIED,
                         instrumentation.getTargetContext().checkSelfPermission(permission));
@@ -554,9 +574,10 @@ public final class ScreenOffVoiceTest {
                         () -> permissionButton(ui, buttonId, false));
                 assertTrue(get(remote.socket.send(SignalingSocket.Command.CANCEL, ring, false), 4));
                 remote.waitEnded(ring);
+                owned.compareAndSet(ring, null);
                 eventually("Original ring must disappear under the open permission dialog", 8,
                         () -> status(activity, "已连接 · 可发起语音"));
-                String replacement = incoming(activity, remote);
+                String replacement = incoming(activity, remote, owned);
                 assertNotEquals(ring, replacement);
                 ring = replacement;
                 eventually("Grant permission only after the ring has changed", 8,
@@ -581,13 +602,20 @@ public final class ScreenOffVoiceTest {
         // A was rejected locally during a real WSS outage. The caller cancels it and
         // starts B before we reconnect; a pending decline must never leak into B.
         interruptApp(remote, ring, gate);
+        eventually("An offline cached ring can be declined but not accepted", 8,
+                () -> !button(activity, "接听语音", false) && !button(activity, "仅接听语音", false)
+                        && button(activity, "结束 / 拒接", false)
+                        && status(activity, "信令重连中 · 可先拒接来电"));
+        assertFalse("Offline ring cannot retain microphone foreground mode", callNotification(notifications));
         assertTrue(button(activity, "结束 / 拒接", true));
         eventually("Offline decline must retire the local ring", 5,
                 () -> status(activity, "已在本机挂断，等待同步"));
         assertTrue(get(remote.socket.send(SignalingSocket.Command.CANCEL, ring, false), 4));
         remote.waitEnded(ring);
+        owned.compareAndSet(ring, null);
         assertTrue(get(remote.socket.send(SignalingSocket.Command.INITIATE_VOICE, null, false), 4));
         String fresh = remote.waitCall("ringing", null).getString("id");
+        owned.set(fresh);
         assertNotEquals(ring, fresh);
         gate.resume();
         eventually("A new call survives stale offline rejection", 12, () -> button(activity, "接听语音", false));
@@ -618,6 +646,7 @@ public final class ScreenOffVoiceTest {
             gate.resume();
             activity.moveToState(Lifecycle.State.RESUMED);
             remote.waitEnded(fresh);
+            owned.compareAndSet(fresh, null);
             eventually("Same-call acknowledgement clears the intent and permits redial", 12,
                     () -> !record.exists() && button(activity, "发起语音通话", false) && !callNotification(notifications));
         } finally {
@@ -626,9 +655,11 @@ public final class ScreenOffVoiceTest {
         }
     }
 
-    private static String incoming(ActivityScenario<MainActivity> activity, Member remote) throws Exception {
+    private static String incoming(ActivityScenario<MainActivity> activity, Member remote,
+            AtomicReference<String> owned) throws Exception {
         assertTrue(get(remote.socket.send(SignalingSocket.Command.INITIATE_VOICE, null, false), 4));
         String id = remote.waitCall("ringing", null).getString("id");
+        owned.set(id);
         eventually("The native UI must show the incoming voice ring", 10,
                 () -> button(activity, "接听语音", false));
         return id;

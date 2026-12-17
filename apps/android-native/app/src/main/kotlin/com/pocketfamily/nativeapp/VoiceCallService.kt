@@ -118,7 +118,10 @@ class VoiceCallService : Service() {
         fun begin(accept: Boolean, expectedCallId: String? = null) {
             if (accept == (expectedCallId != null)) requestCall(expectedCallId)
         }
-        fun hangup() = endCall()
+        @JvmOverloads
+        fun hangup(expectedCallId: String? = null) {
+            if (expectedCallId == null || incomingCallId == expectedCallId) endCall(expectedCallId)
+        }
 
         fun receivedAudioBytes(): CompletionStage<Long> =
             if (observer == null) CompletableFuture.completedFuture(0L)
@@ -343,7 +346,8 @@ class VoiceCallService : Service() {
             if (call == VoiceCallSession.Screen.AUTH_UNAVAILABLE || call == VoiceCallSession.Screen.CLOSED ||
                 (call.canConsent() && ring != pendingAcceptId) ||
                 ((progressed || pendingAcceptId != null) && (call == VoiceCallSession.Screen.ENDING ||
-                    call == VoiceCallSession.Screen.IDLE || call == VoiceCallSession.Screen.OFFLINE))) {
+                    call == VoiceCallSession.Screen.IDLE || call == VoiceCallSession.Screen.OFFLINE ||
+                    call == VoiceCallSession.Screen.INCOMING_OFFLINE))) {
                 dropForeground()
             } else getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification())
         }

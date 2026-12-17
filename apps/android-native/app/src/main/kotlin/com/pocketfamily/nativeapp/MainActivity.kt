@@ -56,7 +56,7 @@ class MainActivity : Activity() {
     private var notificationAsked = false
     private class VoiceRequest(val owner: VoiceCallService.LocalBinder, val incomingId: String?)
     private var permissionWork: VoiceRequest? = null
-    private var consentCallId: String? = null
+    private var callActionId: String? = null
     private var ringingCallId: String? = null
     private var silencedCallId: String? = null
     private var resumed = false
@@ -135,10 +135,10 @@ class MainActivity : Activity() {
         val actions = home.card("语音通话")
         accounts = actions
         call = button(actions, "发起语音通话", { withMic(null) }, FamilyHomeView.Tone.PRIMARY)
-        accept = button(actions, "接听语音", { consentCallId?.let(::withMic) }, FamilyHomeView.Tone.PRIMARY)
+        accept = button(actions, "接听语音", { callActionId?.let(::withMic) }, FamilyHomeView.Tone.PRIMARY)
         hangup = button(actions, "结束 / 拒接", {
             silenceRing()
-            session?.hangup()
+            session?.hangup(callActionId)
         }, FamilyHomeView.Tone.DANGER)
         mute = button(actions, "静音", { session?.mute() })
         route = button(actions, "音频输出", ::chooseRoute)
@@ -275,8 +275,8 @@ class MainActivity : Activity() {
     private fun render(state: VoiceCallService.State) {
         if (!visible) return
         val paired = state.host != null
-        if (state.incomingCallId != null && state.incomingCallId != consentCallId) setPocketFullscreen(false)
-        consentCallId = state.incomingCallId
+        if (state.incomingCallId != null && state.incomingCallId != callActionId) setPocketFullscreen(false)
+        callActionId = state.incomingCallId
         ringingCallId = state.incomingCallId.takeIf { state.call.isIncoming() }
         if (silencedCallId != ringingCallId) silencedCallId = null
         syncRing()
@@ -305,6 +305,7 @@ class MainActivity : Activity() {
             VoiceCallSession.Screen.DIALING, VoiceCallSession.Screen.OUTGOING -> "等待家人接听"
             VoiceCallSession.Screen.INCOMING -> "收到家人的语音来电"
             VoiceCallSession.Screen.INCOMING_AUDIO_ONLY -> "收到视频来电，可先接听语音；摄像头默认关闭"
+            VoiceCallSession.Screen.INCOMING_OFFLINE -> "信令重连中 · 可先拒接来电"
             VoiceCallSession.Screen.RECOVERABLE -> "上一通话未结束，恢复语音时麦克风默认静音"
             VoiceCallSession.Screen.RECOVERABLE_OFFLINE -> "上一通话未结束 · 可先挂断，联网后同步"
             VoiceCallSession.Screen.RECONNECTING -> "信令重连中 · 可静音或挂断"
@@ -530,7 +531,7 @@ class MainActivity : Activity() {
     }
 
     private fun current(event: VoiceRequest) = visible && session === event.owner &&
-        if (event.incomingId != null) accept.isEnabled && consentCallId == event.incomingId else call.isEnabled
+        if (event.incomingId != null) accept.isEnabled && callActionId == event.incomingId else call.isEnabled
 
     private fun submit(event: VoiceRequest) {
         if (current(event)) event.owner.begin(event.incomingId != null, event.incomingId)
@@ -578,7 +579,7 @@ class MainActivity : Activity() {
         updateCamera(null)
         preview.stop()
         permissionWork = null
-        consentCallId = null
+        callActionId = null
         ringingCallId = null
         ringer.stop()
         session?.detach(observer)

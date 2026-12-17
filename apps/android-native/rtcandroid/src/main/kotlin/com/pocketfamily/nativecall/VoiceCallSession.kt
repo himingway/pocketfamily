@@ -22,7 +22,7 @@ class VoiceCallSession(
     private val listener: Listener,
 ) : AutoCloseable {
     enum class Screen {
-        OFFLINE, IDLE, DIALING, INCOMING, INCOMING_AUDIO_ONLY, OUTGOING, RECOVERABLE, RECOVERABLE_OFFLINE,
+        OFFLINE, IDLE, DIALING, INCOMING, INCOMING_AUDIO_ONLY, INCOMING_OFFLINE, OUTGOING, RECOVERABLE, RECOVERABLE_OFFLINE,
         CONNECTING, IN_CALL, RECONNECTING, RECEIVE_FAILED, SEND_FAILED, MEDIA_FAILED, ENDING, AUTH_UNAVAILABLE, CLOSED;
 
         // A failed receiver does not stop the independent microphone sender.
@@ -34,7 +34,7 @@ class VoiceCallSession(
         fun canConsent(): Boolean = isIncoming() || this == RECOVERABLE
 
         fun canEnd(): Boolean = canMute() || canConsent() || this == RECOVERABLE_OFFLINE ||
-            this == OUTGOING || this == DIALING
+            this == INCOMING_OFFLINE || this == OUTGOING || this == DIALING
 
         fun hasVoiceOutput(): Boolean = this == IN_CALL || this == SEND_FAILED || this == RECONNECTING
 
@@ -55,7 +55,7 @@ class VoiceCallSession(
             }
         }
     }
-    fun interface Listener { fun changed(screen: Screen, muted: Boolean, consentCallId: String?) }
+    fun interface Listener { fun changed(screen: Screen, muted: Boolean, actionCallId: String?) }
 
     private val connectivity = context.applicationContext.getSystemService(ConnectivityManager::class.java)
     private val journal = VoiceEndJournal(context.applicationContext.noBackupFilesDir,
@@ -472,7 +472,8 @@ class VoiceCallSession(
 
     private fun active() = !closed && !terminal && !closing
     private fun emit(screen: Screen) = listener.changed(
-        screen, media.isMuted(), if (screen.canConsent()) serverCallId else null,
+        screen, media.isMuted(),
+        if (screen.canConsent() || screen == Screen.INCOMING_OFFLINE) serverCallId else null,
     )
 
     private fun render() {
@@ -491,7 +492,9 @@ class VoiceCallSession(
                 else Screen.RECONNECTING)
         } else when {
             pendingEnd != null -> emit(Screen.ENDING)
-            ringId != null && ringIncoming && !authorityReady -> emit(Screen.OFFLINE)
+            // The cached exact ring may be declined locally, but never answered or sounded
+            // until an authoritative snapshot confirms that it is still the current ring.
+            ringId != null && ringIncoming && !authorityReady -> emit(Screen.INCOMING_OFFLINE)
             ringId != null -> emit(when {
                 !ringIncoming -> Screen.OUTGOING
                 nonVoiceMode -> Screen.INCOMING_AUDIO_ONLY

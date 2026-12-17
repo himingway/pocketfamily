@@ -53,6 +53,10 @@ esac
 phase=$(<"$progress_file")
 if [[ "$stage" == "native-build" && "$status" -eq 0 ]]; then
   python3 -B .github/scripts/check-test-results.py jvm || status=$?
+elif [[ "$stage" == "web-e2e" ]]; then
+  report_status=0
+  python3 -B .github/scripts/check-web-e2e-results.py "$progress_file" || report_status=$?
+  if [[ "$status" -eq 0 ]]; then status=$report_status; fi
 elif [[ "$stage" == "native-stack" ]]; then
   report_status=0
   case "$phase" in
@@ -80,6 +84,9 @@ if [[ "$status" -ne 0 ]]; then
   if [[ "$stage" == native-build || "$stage:$phase" == native-stack:fixture-gradle-instrumentation ]]; then
     # Gradle's plain-console task status lets us separate these cases without
     # printing task lines, assertion text, filesystem paths or URLs.
+    if grep -Eiq '^[[:space:]]*(> )?Could not resolve (all |the )' "$capture"; then
+      echo 'Gradle failure category: dependency resolution.'
+    fi
     if grep -Eq '^> Task :(app|nativecall|rtcandroid):(compile|kapt|ksp|merge|process|dex|package|validateSigning|assemble)[[:alnum:]]* FAILED$' "$capture"; then
       echo 'Gradle failure category: compilation or packaging.'
     fi

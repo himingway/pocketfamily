@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
@@ -5,9 +6,9 @@ import { expect, test, type Page } from "@playwright/test";
 import { buildServerApp, type PocketFamilyApp } from "../../apps/server/dist/app.js";
 import type { ServerConfig } from "../../apps/server/dist/config.js";
 
-const MOCK_MTX_PASS = "ULTRA_SECRET_MTX_PASS_9981";
-const ADMIN_SECRET = "test-admin-secret-e2e-2026";
-const JWT_SECRET = "e2e-jwt-signing-secret-must-be-at-least-32-chars!!";
+const MOCK_MTX_PASS = randomBytes(32).toString("hex");
+const ADMIN_SECRET = randomBytes(32).toString("hex");
+const JWT_SECRET = randomBytes(32).toString("hex");
 
 interface MockMediaMtxFullStats {
   whipPostPaths: string[];
@@ -938,9 +939,48 @@ test.describe("PocketFamily Full-Stack Real Chromium E2E (apps/web + apps/server
     const dad1Ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const dad2Ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const homeCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    type VoicePackets = { sent: number; received: number };
+    const observeVoicePackets = () => {
+      const connections: RTCPeerConnection[] = [];
+      const Original = window.RTCPeerConnection;
+      window.RTCPeerConnection = class extends Original {
+        constructor(config?: RTCConfiguration) {
+          super(config);
+          connections.push(this);
+        }
+      };
+      Object.assign(window, {
+        __pfVoicePackets: async (): Promise<VoicePackets> => {
+          const packets: VoicePackets = { sent: 0, received: 0 };
+          for (const pc of connections) {
+            if (pc.connectionState !== "connected") continue;
+            const report = await pc.getStats();
+            report.forEach((stat) => {
+              if ((stat.kind ?? stat.mediaType) !== "audio") return;
+              if (stat.type === "outbound-rtp") packets.sent += stat.packetsSent ?? 0;
+              if (stat.type === "inbound-rtp") packets.received += stat.packetsReceived ?? 0;
+            });
+          }
+          return packets;
+        },
+      });
+    };
+    await Promise.all([dad1Ctx.addInitScript(observeVoicePackets), homeCtx.addInitScript(observeVoicePackets)]);
     const dad1Page = await dad1Ctx.newPage();
     const dad2Page = await dad2Ctx.newPage();
     const homePage = await homeCtx.newPage();
+    const voicePackets = () => Promise.all([dad1Page, homePage].map((page) =>
+      page.evaluate(() => (window as unknown as { __pfVoicePackets: () => Promise<VoicePackets> }).__pfVoicePackets()),
+    ));
+    const countVoiceTransports = () => ({
+      publishers: mtx.stats.whipPostPaths.filter((p) => p.startsWith("call/")).length,
+      readers: mtx.stats.whepPostPaths.filter((p) => p.startsWith("call/")).length,
+      deletes: mtx.stats.deletedPaths.filter((p) => p.startsWith("call/")).length,
+    });
+    const voiceContinued = async (previous: VoicePackets[]): Promise<boolean> =>
+      (await voicePackets()).every((now, i) =>
+        now.sent > previous[i].sent && now.received > previous[i].received,
+      );
 
     try {
       const [dadCode1, dadCode2, homeCode] = await Promise.all([
@@ -969,13 +1009,26 @@ test.describe("PocketFamily Full-Stack Real Chromium E2E (apps/web + apps/server
         )
         .toBe(true);
 
-      // Simulate DJI Pocket 4 battery/network drop mid-call -> call MUST stay alive!
+      await expect.poll(
+        async () => (await voicePackets()).every(({ sent, received }) => sent > 0 && received > 0),
+        { timeout: 10_000 },
+      ).toBe(true);
+      const beforeDrop = await voicePackets();
+      const voiceTransports = countVoiceTransports();
+      const callId = pfApp.callManager.currentCall?.id;
+      expect(callId).toBeTruthy();
+
+      // Pocket status and voice readiness are independent; check the fallback and actual packet progress.
       mtx.setPocket4Online(false);
-      await expect(homePage.locator("text=外置镜头暂未推流 · 语音已接通")).toBeVisible({
+      await expect(homePage.getByTestId("active-call-screen").getByText("外置镜头暂未推流")).toBeVisible({
         timeout: 6_000,
       });
       await expect(dad1Page.getByTestId("active-call-screen")).toBeVisible();
       await expect(homePage.getByTestId("active-call-screen")).toBeVisible();
+      await expect.poll(() => voiceContinued(beforeDrop), { timeout: 8_000 }).toBe(true);
+      expect(pfApp.callManager.currentCall).toMatchObject({ id: callId, status: "active" });
+      expect(countVoiceTransports()).toEqual(voiceTransports);
+      const beforeRecovery = await voicePackets();
 
       // Pocket 4 reconnects -> Home automatically resumes HD video while call stays uninterrupted
       mtx.setPocket4Online(true);
@@ -989,6 +1042,10 @@ test.describe("PocketFamily Full-Stack Real Chromium E2E (apps/web + apps/server
           { timeout: 10_000 },
         )
         .toBe(true);
+
+      await expect.poll(() => voiceContinued(beforeRecovery), { timeout: 8_000 }).toBe(true);
+      expect(pfApp.callManager.currentCall).toMatchObject({ id: callId, status: "active" });
+      expect(countVoiceTransports()).toEqual(voiceTransports);
 
       // End call cleanly, then pair Dad Phone 2 -> Dad Phone 1 gracefully sees preemption notice
       await dad1Page.getByTestId("call-hangup-btn").click();

@@ -76,7 +76,7 @@ jobs:
       - name: Install Chromium
         run: bash .github/scripts/public-ci.sh web-chromium-install pnpm exec playwright install --with-deps chromium
       - name: Run Chromium tests with synthetic media and local fixture services
-        run: bash .github/scripts/public-ci.sh web-e2e pnpm test:e2e --trace=off --reporter=line
+        run: bash .github/scripts/public-ci.sh web-e2e pnpm test:e2e --trace=off --reporter=./.github/scripts/playwright-public-reporter.ts
 
   android-build:
     name: Android JVM and normal Debug APK gate
