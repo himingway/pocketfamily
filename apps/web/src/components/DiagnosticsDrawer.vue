@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { AudioMuteStrategy, DiagnosticSnapshot, StreamRole } from "@pocketfamily/shared";
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
@@ -155,6 +155,19 @@ async function copyFullJson() {
     store.showToast("复制失败，请检查剪贴板权限");
   }
 }
+function handleKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape" && store.diagnosticsOpen) {
+    store.diagnosticsOpen = false;
+  }
+}
+
+onMounted(() => {
+  window.addEventListener("keydown", handleKeydown);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", handleKeydown);
+});
 </script>
 
 <template>

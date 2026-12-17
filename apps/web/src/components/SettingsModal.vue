@@ -1,8 +1,22 @@
 <script setup lang="ts">
-import { watch } from "vue";
+import { onBeforeUnmount, onMounted, watch } from "vue";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
+
+function handleKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape" && store.settingsOpen) {
+    store.settingsOpen = false;
+  }
+}
+
+onMounted(() => {
+  window.addEventListener("keydown", handleKeydown);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", handleKeydown);
+});
 
 watch(
   () => store.settingsOpen,
@@ -34,7 +48,8 @@ function openDiagnostics() {
         <h2 class="text-lg font-semibold">家庭设置</h2>
         <button
           type="button"
-          class="w-9 h-9 rounded-full pf-muted-surface flex items-center justify-center text-sm"
+          aria-label="关闭设置"
+          class="w-9 h-9 rounded-full pf-muted-surface flex items-center justify-center text-sm transition active:scale-95"
           @click="store.settingsOpen = false"
         >
           ✕

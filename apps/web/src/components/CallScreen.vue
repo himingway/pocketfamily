@@ -16,6 +16,7 @@ const localVideoRef = ref<HTMLVideoElement | null>(null);
 const peerVideoRef = ref<HTMLVideoElement | null>(null);
 const pocket4VideoRef = ref<HTMLVideoElement | null>(null);
 const swapExternalPrimary = ref(false);
+const peerPhoneStageActive = ref(false);
 
 // Fullscreen / Immersive state for CallScreen (NEVER uses iOS webkitEnterFullscreen so voice session stays intact)
 const isFullscreen = ref(false);
@@ -46,12 +47,12 @@ const isPocket4Primary = computed(() => {
 });
 
 const hasAnyVideoStage = computed(
-  () => showPocket4Canvas.value || store.peerVideoExpected || store.cameraEnabled,
+  () => showPocket4Canvas.value || store.peerVideoExpected || store.cameraEnabled || peerPhoneStageActive.value,
 );
 
 const modeBadgeText = computed(() => {
   if (store.localPocket4InCall) return "外置镜头";
-  if (store.peerVideoExpected || store.cameraEnabled) return "视频通话";
+  if (store.peerVideoExpected || store.cameraEnabled || peerPhoneStageActive.value) return "视频通话";
   return "语音通话";
 });
 
@@ -65,6 +66,11 @@ const pocket4VideoClass = computed(() => {
   }
   return `absolute inset-0 w-full h-full ${fit} bg-black`;
 });
+
+function isPocket4VideoLandscape(): boolean {
+  const v = pocket4VideoRef.value;
+  return Boolean(v && v.videoWidth > 0 && v.videoHeight > 0 && v.videoWidth > v.videoHeight);
+}
 
 function syncElements() {
   store.registerCallVideoElements({
@@ -96,6 +102,12 @@ function handlePocket4VideoClick() {
   controlsHidden.value = !controlsHidden.value;
 }
 
+function handlePeerStageTap() {
+  if (isFullscreen.value) {
+    controlsHidden.value = !controlsHidden.value;
+  }
+}
+
 async function toggleCallFullscreen() {
   if (isFullscreen.value) {
     isFullscreen.value = false;
@@ -108,9 +120,10 @@ async function toggleCallFullscreen() {
     return;
   }
 
+  const preferLandscape = isPocket4Primary.value && isPocket4VideoLandscape();
   isFullscreen.value = true;
   if (canUseElementFullscreen(callRootRef.value)) {
-    const entered = await enterElementFullscreen(callRootRef.value, isPocket4Primary.value);
+    const entered = await enterElementFullscreen(callRootRef.value, preferLandscape);
     elementFsActive.value = entered;
     if (isPocket4Primary.value) {
       controlsHidden.value = true;
@@ -120,6 +133,13 @@ async function toggleCallFullscreen() {
     elementFsActive.value = false;
     controlsHidden.value = true;
   }
+
+  if (typeof window !== "undefined") {
+    isPortrait.value = window.innerHeight >= window.innerWidth;
+  }
+  if (isFullscreen.value && isPortrait.value && preferLandscape) {
+    rotatedLandscape.value = true;
+  }
 }
 
 function handleFullscreenChange() {
@@ -128,6 +148,12 @@ function handleFullscreenChange() {
     isFullscreen.value = false;
     controlsHidden.value = false;
     rotatedLandscape.value = false;
+  }
+}
+
+function handleKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape" && isFullscreen.value) {
+    void toggleCallFullscreen();
   }
 }
 
@@ -143,6 +169,7 @@ onMounted(() => {
   syncElements();
   document.addEventListener("fullscreenchange", handleFullscreenChange);
   document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
+  window.addEventListener("keydown", handleKeydown);
   window.addEventListener("resize", handleViewportResize);
   window.addEventListener("orientationchange", handleViewportResize);
 });
@@ -154,13 +181,16 @@ watch([localVideoRef, peerVideoRef, pocket4VideoRef], () => {
 watch(isPocket4Primary, (primary) => {
   if (!primary) {
     rotatedLandscape.value = false;
-    controlsHidden.value = false;
+    if (!isFullscreen.value) {
+      controlsHidden.value = false;
+    }
   }
 });
 
 onBeforeUnmount(() => {
   document.removeEventListener("fullscreenchange", handleFullscreenChange);
   document.removeEventListener("webkitfullscreenchange", handleFullscreenChange);
+  window.removeEventListener("keydown", handleKeydown);
   window.removeEventListener("resize", handleViewportResize);
   window.removeEventListener("orientationchange", handleViewportResize);
   if (elementFsActive.value || isDocumentFullscreen()) {
@@ -210,7 +240,16 @@ onBeforeUnmount(() => {
         @click="isPocket4Primary && (swapExternalPrimary = !swapExternalPrimary)"
       />
 
-      <!-- Local Camera Floating PiP (portrait & landscape safe) -->
+      <!-- Opt-in Bilateral Phone Camera Stage + Floating PiP + Compact Action Pills -->
+      <PeerPhoneCamera
+        :pocket4-primary="isPocket4Primary"
+        :legacy-video-active="store.peerVideoExpected"
+        :controls-hidden="(isPocket4Primary || peerPhoneStageActive) && controlsHidden"
+        @stage-active="peerPhoneStageActive = $event"
+        @stage-tap="handlePeerStageTap"
+      />
+
+      <!-- Local Legacy Camera Floating PiP (portrait & landscape safe, mirrored for front camera) -->
       <video
         v-show="store.cameraEnabled && store.localStream && !(isPocket4Primary && controlsHidden)"
         ref="localVideoRef"
@@ -218,22 +257,23 @@ onBeforeUnmount(() => {
         autoplay
         playsinline
         muted
-        :class="
+        :class="[
+          store.cameraFacing === 'user' ? '-scale-x-100' : '',
           isPocket4Primary && store.peerVideoExpected
             ? 'absolute top-20 left-4 w-24 sm:w-32 aspect-[3/4] rounded-2xl object-cover border border-white/25 shadow-lg z-20 bg-neutral-900'
-            : 'absolute top-20 right-4 w-24 sm:w-32 aspect-[3/4] rounded-2xl object-cover border border-white/25 shadow-lg z-20 bg-neutral-900'
-        "
+            : 'absolute top-20 right-4 w-24 sm:w-32 aspect-[3/4] rounded-2xl object-cover border border-white/25 shadow-lg z-20 bg-neutral-900',
+        ]"
       />
 
       <!-- Voice-only or Waiting-for-video Calm Backdrop -->
       <div
         v-if="
-          (!showPocket4Canvas || !store.pocket4Stream) && !store.peerVideoExpected
+          (!showPocket4Canvas || !store.pocket4Stream) && !store.peerVideoExpected && !peerPhoneStageActive
         "
         class="absolute inset-0 flex flex-col items-center justify-center px-6 text-center pointer-events-none"
       >
         <div
-          class="w-24 h-24 rounded-full flex items-center justify-center text-3xl font-semibold mb-4 shadow-lg"
+          class="w-24 h-24 rounded-full flex items-center justify-center text-3xl font-semibold mb-4 shadow-xl"
           style="background: var(--pf-accent)"
         >
           {{ peerName.slice(0, 1) }}
@@ -248,12 +288,12 @@ onBeforeUnmount(() => {
         </p>
       </div>
 
-      <!-- Minimal corner tap pill when controls are hidden in immersive Pocket 4 view -->
+      <!-- Minimal corner tap pill when controls are hidden in immersive view -->
       <button
-        v-if="isPocket4Primary && controlsHidden"
+        v-if="(isPocket4Primary || peerPhoneStageActive) && controlsHidden"
         type="button"
         data-testid="call-restore-controls-btn"
-        class="absolute top-3 right-3 safe-top z-20 px-3 py-1.5 rounded-full text-xs bg-black/50 text-white/85 backdrop-blur-md"
+        class="absolute top-3 right-3 safe-top z-20 px-3.5 py-1.5 rounded-full text-xs font-medium bg-black/60 border border-white/15 text-white/95 backdrop-blur-md shadow-md active:scale-95 transition"
         @click="controlsHidden = false"
       >
         显示控制栏
@@ -261,11 +301,11 @@ onBeforeUnmount(() => {
 
       <!-- Top Floating Status Header -->
       <div
-        v-show="!(isPocket4Primary && controlsHidden)"
-        class="absolute top-0 inset-x-0 px-4 pt-3 safe-top z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/70 to-transparent pb-8"
+        v-show="!((isPocket4Primary || peerPhoneStageActive) && controlsHidden)"
+        class="absolute top-0 inset-x-0 px-3.5 sm:px-4 pt-3 safe-top z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/75 to-transparent pb-8"
       >
         <div class="flex items-center gap-2 min-w-0">
-          <span class="px-3 py-1 rounded-full text-xs font-medium bg-white/15 backdrop-blur-md shrink-0">
+          <span class="px-2.5 py-1 rounded-full text-xs font-medium bg-white/15 backdrop-blur-md shrink-0">
             {{ modeBadgeText }}
           </span>
           <span data-testid="call-timer" class="text-sm font-medium tabular-nums text-white/90 shrink-0">
@@ -278,8 +318,8 @@ onBeforeUnmount(() => {
             v-if="isPocket4Primary && (isPortrait || rotatedLandscape)"
             type="button"
             data-testid="call-rotate-btn"
-            class="px-2.5 py-1.5 rounded-full text-xs backdrop-blur-md transition"
-            :class="rotatedLandscape ? 'bg-amber-400 text-neutral-950 font-medium' : 'bg-white/15 text-white/90'"
+            class="px-2.5 py-1.5 rounded-full text-xs backdrop-blur-md transition active:scale-95"
+            :class="rotatedLandscape ? 'bg-amber-400 text-neutral-950 font-medium' : 'bg-white/15 text-white/95'"
             @click="rotatedLandscape = !rotatedLandscape"
           >
             {{ rotatedLandscape ? "竖屏" : "横屏" }}
@@ -289,7 +329,7 @@ onBeforeUnmount(() => {
             v-if="isPocket4Primary"
             type="button"
             data-testid="call-fit-btn"
-            class="px-2.5 py-1.5 rounded-full text-xs bg-white/15 backdrop-blur-md text-white/90"
+            class="px-2.5 py-1.5 rounded-full text-xs bg-white/15 backdrop-blur-md text-white/95 active:scale-95 transition"
             @click="pocket4Fill = !pocket4Fill"
           >
             {{ pocket4Fill ? "适应" : "铺满" }}
@@ -299,7 +339,7 @@ onBeforeUnmount(() => {
             v-if="hasAnyVideoStage"
             type="button"
             data-testid="call-fullscreen-btn"
-            class="px-2.5 py-1.5 rounded-full text-xs bg-white/15 backdrop-blur-md text-white/90"
+            class="px-2.5 py-1.5 rounded-full text-xs bg-white/15 backdrop-blur-md text-white/95 active:scale-95 transition"
             @click="toggleCallFullscreen()"
           >
             {{ isFullscreen ? "退出全屏" : "全屏" }}
@@ -307,7 +347,7 @@ onBeforeUnmount(() => {
 
           <button
             type="button"
-            class="px-2.5 py-1.5 rounded-full text-xs bg-white/15 backdrop-blur-md text-white/90"
+            class="px-2.5 py-1.5 rounded-full text-xs bg-white/15 backdrop-blur-md text-white/95 active:scale-95 transition"
             @click="store.diagnosticsOpen = true"
           >
             状态
@@ -316,44 +356,52 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Gentle Floating Notices (Autoplay / Weak Network / Reconnecting) -->
-      <div class="absolute top-28 inset-x-4 z-30 flex flex-col items-center gap-2 pointer-events-none">
+      <div class="absolute top-24 inset-x-4 z-30 flex flex-col items-center gap-2 pointer-events-none">
         <button
           v-if="store.autoplayBlocked"
           type="button"
           data-testid="autoplay-unlock-btn"
-          class="pointer-events-auto px-4 py-2 rounded-full text-xs font-medium bg-amber-500 text-neutral-950 shadow-lg"
+          class="pointer-events-auto px-4 py-2 rounded-full text-xs font-medium bg-amber-500 text-neutral-950 shadow-lg active:scale-95 transition"
           @click="store.unlockAudioPlayback()"
         >
           浏览器限制了声音播放 · 点击恢复通话声音
         </button>
 
-        <button v-if="store.voiceSendFailed" type="button" data-testid="retry-voice-uplink"
-          class="pointer-events-auto px-4 py-2 rounded-full text-xs bg-red-500/90 text-white"
-          @click="store.retryVoiceLeg('publish')">
+        <button
+          v-if="store.voiceSendFailed"
+          type="button"
+          data-testid="retry-voice-uplink"
+          class="pointer-events-auto px-4 py-2 rounded-full text-xs font-medium bg-red-500/95 text-white shadow-lg active:scale-95 transition"
+          @click="store.retryVoiceLeg('publish')"
+        >
           对方可能听不见你 · 重试发送语音
         </button>
-        <button v-if="store.voiceReceiveFailed" type="button" data-testid="retry-voice-downlink"
-          class="pointer-events-auto px-4 py-2 rounded-full text-xs bg-red-500/90 text-white"
-          @click="store.retryVoiceLeg('peer')">
+        <button
+          v-if="store.voiceReceiveFailed"
+          type="button"
+          data-testid="retry-voice-downlink"
+          class="pointer-events-auto px-4 py-2 rounded-full text-xs font-medium bg-red-500/95 text-white shadow-lg active:scale-95 transition"
+          @click="store.retryVoiceLeg('peer')"
+        >
           暂时收不到对方语音 · 重试接收
         </button>
 
         <div
           v-if="store.isReconnectingAny"
-          class="px-4 py-1.5 rounded-full text-xs bg-black/65 text-amber-200 backdrop-blur-md"
+          class="px-4 py-1.5 rounded-full text-xs bg-black/70 text-amber-200 border border-white/10 backdrop-blur-md"
         >
           网络波动，正在自动恢复连接...
         </div>
 
         <div
           v-if="store.weakNetworkNotice"
-          class="pointer-events-auto flex items-center gap-2 px-4 py-1.5 rounded-full text-xs bg-black/70 text-neutral-100 backdrop-blur-md"
+          class="pointer-events-auto flex items-center gap-2 px-4 py-1.5 rounded-full text-xs bg-black/75 text-neutral-100 border border-white/10 backdrop-blur-md"
         >
           <span>{{ store.weakNetworkNotice }}</span>
           <button
             v-if="store.networkAdaptationLevel === 'voice_only_emergency'"
             type="button"
-            class="underline text-amber-300"
+            class="underline text-amber-300 font-medium"
             @click="store.retryPocket4Watch()"
           >
             尝试恢复高清
@@ -363,33 +411,37 @@ onBeforeUnmount(() => {
         <button
           v-if="store.circuitBreakerNotice"
           type="button"
-          class="pointer-events-auto px-4 py-2 rounded-full text-xs font-medium bg-red-500/90 text-white shadow-lg"
+          class="pointer-events-auto px-4 py-2 rounded-full text-xs font-medium bg-red-500/95 text-white shadow-lg active:scale-95 transition"
           @click="store.manualRebuildAll()"
         >
           {{ store.circuitBreakerNotice }}
         </button>
       </div>
 
-
-      <!-- Floating Glass Bottom Control Dock -->
+      <!-- Floating Glass Bottom Control Dock (Unified SVG Icons) -->
       <div
-        v-show="!(isPocket4Primary && controlsHidden)"
-        class="absolute bottom-0 inset-x-0 px-4 pb-5 safe-bottom z-20 bg-gradient-to-t from-black/80 via-black/40 to-transparent pt-10"
+        v-show="!((isPocket4Primary || peerPhoneStageActive) && controlsHidden)"
+        class="pointer-events-none absolute bottom-0 inset-x-0 px-4 pb-5 safe-bottom z-20 bg-gradient-to-t from-black/85 via-black/45 to-transparent pt-8"
       >
-        <PeerPhoneCamera />
-        <div class="max-w-md mx-auto flex items-center justify-around gap-2 px-3 py-3 rounded-3xl bg-white/10 backdrop-blur-xl border border-white/15">
+        <div class="pointer-events-auto max-w-md mx-auto flex items-center justify-around gap-1.5 px-3 py-3 rounded-3xl bg-white/10 backdrop-blur-xl border border-white/15 shadow-2xl">
           <!-- Mute -->
           <button
             type="button"
             data-testid="call-mute-btn"
-            class="flex flex-col items-center gap-1 min-w-12"
+            class="flex flex-col items-center gap-1 min-w-12 active:scale-95 transition"
             @click="store.toggleMute()"
           >
             <span
               class="w-12 h-12 rounded-full flex items-center justify-center transition"
-              :class="store.audioMuted ? 'bg-white text-neutral-950' : 'bg-white/15 text-white'"
+              :class="store.audioMuted ? 'bg-white text-neutral-950 shadow-md' : 'bg-white/15 text-white'"
             >
-              {{ store.audioMuted ? "🔇" : "🎙" }}
+              <svg v-if="store.audioMuted" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M3 3l18 18M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V5a3 3 0 0 0-5.94-.6M19 11a7 7 0 0 1-1.26 4M5 11a7 7 0 0 0 11.15 5.63M12 18v3m-3 0h6" />
+              </svg>
+              <svg v-else class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="9" y="2" width="6" height="12" rx="3" />
+                <path stroke-linecap="round" stroke-linejoin="round" d="M5 10a7 7 0 0 0 14 0M12 17v4m-3 0h6" />
+              </svg>
             </span>
             <span class="text-[11px] text-neutral-200">{{ store.audioMuted ? "已静音" : "麦克风" }}</span>
           </button>
@@ -399,33 +451,41 @@ onBeforeUnmount(() => {
             type="button"
             data-testid="call-camera-btn"
             v-if="!store.peerVoiceOnly || store.cameraEnabled"
-            title="旧版网页镜头；与安卓互看时请使用开启视频"
+            title="网页间视频通道；与安卓互看时请使用上方开启视频"
             :disabled="store.phoneCameraBusy"
-            class="flex flex-col items-center gap-1 min-w-12 disabled:opacity-45"
+            class="flex flex-col items-center gap-1 min-w-12 active:scale-95 transition disabled:opacity-45"
             @click="handleCameraButton()"
           >
             <span
               class="w-12 h-12 rounded-full flex items-center justify-center transition"
-              :class="store.cameraEnabled ? 'bg-white/15 text-white' : 'bg-white text-neutral-950'"
+              :class="store.cameraEnabled ? 'bg-emerald-500 text-neutral-950 shadow-md' : 'bg-white/15 text-white'"
             >
-              {{ store.cameraEnabled ? "📹" : "📷" }}
+              <svg v-if="store.cameraEnabled" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="2.5" y="6" width="13.5" height="12" rx="2.5" />
+                <path d="m16 10 5-3v10l-5-3" />
+              </svg>
+              <svg v-else class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M3 3l18 18M10.5 6h3A2.5 2.5 0 0 1 16 8.5v2l5-3v9l-2.5-1.5M16 15.5a2.5 2.5 0 0 1-2.5 2.5H5A2.5 2.5 0 0 1 2.5 15.5v-7A2.5 2.5 0 0 1 5 6h1.2" />
+              </svg>
             </span>
             <span class="text-[11px] text-neutral-200">
               {{ store.cameraEnabled ? "关镜头" : "开网页镜头" }}
             </span>
           </button>
 
-          <!-- Flip Camera (when camera is on) -->
+          <!-- Flip Camera (when legacy web camera is on) -->
           <button
             v-if="store.cameraEnabled"
             type="button"
             data-testid="call-flip-btn"
             :disabled="store.switchingCamera"
-            class="flex flex-col items-center gap-1 min-w-12 disabled:opacity-50"
+            class="flex flex-col items-center gap-1 min-w-12 active:scale-95 transition disabled:opacity-50"
             @click="store.flipCamera()"
           >
             <span class="w-12 h-12 rounded-full bg-white/15 text-white flex items-center justify-center">
-              🔄
+              <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182" />
+              </svg>
             </span>
             <span class="text-[11px] text-neutral-200">翻转</span>
           </button>
@@ -434,14 +494,18 @@ onBeforeUnmount(() => {
           <button
             type="button"
             data-testid="call-external-mode-btn"
-            class="flex flex-col items-center gap-1 min-w-12"
+            class="flex flex-col items-center gap-1 min-w-12 active:scale-95 transition"
             @click="handleExternalToggle()"
           >
             <span
               class="w-12 h-12 rounded-full flex items-center justify-center transition"
-              :class="store.localPocket4InCall ? 'bg-amber-400 text-neutral-950' : 'bg-white/15 text-white'"
+              :class="store.localPocket4InCall ? 'bg-amber-400 text-neutral-950 shadow-md' : 'bg-white/15 text-white'"
             >
-              🎬
+              <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="2.5" y="5" width="19" height="14" rx="2.5" />
+                <circle cx="12" cy="12" r="3" />
+                <path stroke-linecap="round" d="M6.5 8.5h.01" />
+              </svg>
             </span>
             <span class="text-[11px] text-neutral-200">
               {{ store.localPocket4InCall ? "关闭Pocket" : "看Pocket" }}
@@ -452,11 +516,13 @@ onBeforeUnmount(() => {
           <button
             type="button"
             data-testid="call-hangup-btn"
-            class="flex flex-col items-center gap-1 min-w-12"
+            class="flex flex-col items-center gap-1 min-w-12 active:scale-95 transition"
             @click="store.hangupCall()"
           >
-            <span class="w-12 h-12 rounded-full bg-red-600 text-white flex items-center justify-center shadow-lg active:scale-95 transition">
-              📞
+            <span class="w-12 h-12 rounded-full bg-red-600 text-white flex items-center justify-center shadow-lg">
+              <svg class="w-5 h-5 rotate-[135deg]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M2.25 6.75c0 8.284 6.716 15 15 15h2.25a2.25 2.25 0 0 0 2.25-2.25v-1.372c0-.516-.351-.966-.852-1.091l-4.423-1.106c-.44-.11-.902.055-1.173.417l-.97 1.293c-.282.376-.769.542-1.21.38a12.035 12.035 0 0 1-7.143-7.143c-.162-.441.004-.928.38-1.21l1.293-.97c.363-.271.527-.734.417-1.173L6.963 3.102a1.125 1.125 0 0 0-1.091-.852H4.5A2.25 2.25 0 0 0 2.25 4.5v2.25Z" />
+              </svg>
             </span>
             <span class="text-[11px] text-neutral-200">挂断</span>
           </button>

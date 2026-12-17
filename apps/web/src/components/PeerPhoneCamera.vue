@@ -1,8 +1,26 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import type { WhepReader } from "@pocketfamily/rtc-core";
-import type { PhoneCameraError, PhoneCameraPublisher } from "../services/phone-camera";
+import type { PhoneCameraError, PhoneCameraFacing, PhoneCameraPublisher } from "../services/phone-camera";
 import { useAppStore } from "../stores/app";
+
+const props = withDefaults(
+  defineProps<{
+    pocket4Primary?: boolean;
+    legacyVideoActive?: boolean;
+    controlsHidden?: boolean;
+  }>(),
+  {
+    pocket4Primary: false,
+    legacyVideoActive: false,
+    controlsHidden: false,
+  },
+);
+
+const emit = defineEmits<{
+  stageActive: [active: boolean];
+  stageTap: [];
+}>();
 
 const store = useAppStore();
 const video = ref<HTMLVideoElement | null>(null);
@@ -11,12 +29,38 @@ const localStream = shallowRef<MediaStream | null>(null);
 const opened = ref(false);
 const playing = ref(false);
 const sharing = ref(false);
+const flipping = ref(false);
+const localFacing = ref<PhoneCameraFacing>("user");
+const peerFill = ref(false);
 const status = ref("");
 const shareStatus = ref("");
 let reader: WhepReader | null = null;
 let publisher: PhoneCameraPublisher | null = null;
 let timeout: ReturnType<typeof setTimeout> | null = null;
 let frameWatch: ReturnType<typeof setInterval> | null = null;
+
+const peerTakesMainStage = computed(
+  () => opened.value && playing.value && !props.pocket4Primary && !props.legacyVideoActive,
+);
+
+const peerVideoClass = computed(() => {
+  if (!props.pocket4Primary && !props.legacyVideoActive) {
+    const fit = peerFill.value ? "object-cover" : "object-contain";
+    return `absolute inset-0 z-10 w-full h-full bg-black ${fit} transition-opacity duration-200 ${playing.value ? "opacity-100" : "opacity-0 pointer-events-none"}`;
+  }
+  if (props.controlsHidden) {
+    return "hidden";
+  }
+  return "absolute top-20 left-4 z-20 w-32 sm:w-40 aspect-[3/4] rounded-2xl border border-white/25 bg-black object-cover shadow-xl";
+});
+
+watch(
+  peerTakesMainStage,
+  (active) => {
+    emit("stageActive", active);
+  },
+  { immediate: true },
+);
 
 function clearTimeoutOnce() {
   if (timeout !== null) clearTimeout(timeout);
@@ -32,6 +76,7 @@ function closeReader() {
   frameWatch = null;
   opened.value = false;
   playing.value = false;
+  peerFill.value = false;
   if (video.value) {
     video.value.pause();
     video.value.srcObject = null;
@@ -43,6 +88,8 @@ function closePublisher() {
   const previous = publisher;
   publisher = null;
   sharing.value = false;
+  flipping.value = false;
+  localFacing.value = "user";
   localStream.value = null;
   if (localVideo.value) localVideo.value.srcObject = null;
   previous?.close();
@@ -114,9 +161,30 @@ function toggleVideo() {
   }
   publisher = source;
   sharing.value = true;
+  localFacing.value = "user";
   shareStatus.value = "正在连接本机摄像头…";
   startReading();
   source.start();
+}
+
+async function flipLocalCamera() {
+  const active = publisher;
+  if (!active || flipping.value) return;
+  flipping.value = true;
+  try {
+    const next = await active.flip();
+    if (next && publisher === active) {
+      localFacing.value = next;
+    }
+  } finally {
+    flipping.value = false;
+  }
+}
+
+function handlePeerVideoClick() {
+  if (peerTakesMainStage.value) {
+    emit("stageTap");
+  }
 }
 
 function onPlaying() {
@@ -172,41 +240,112 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="relative mx-auto mb-2 flex max-w-md flex-wrap items-center gap-2">
+  <!-- Peer phone video: full main stage when no Pocket 4 / legacy video takes primary, else floating PiP -->
+  <video
+    v-show="opened"
+    ref="video"
+    data-testid="peer-phone-video"
+    :class="peerVideoClass"
+    autoplay
+    muted
+    playsinline
+    @playing="onPlaying"
+    @click="handlePeerVideoClick"
+    @dblclick="peerTakesMainStage && (peerFill = !peerFill)"
+  />
+
+  <!-- Local phone camera floating PiP in top-right corner with quick flip button -->
+  <div
+    v-show="localStream && !controlsHidden"
+    class="absolute top-20 right-4 z-20 w-24 sm:w-32 aspect-[3/4] rounded-2xl overflow-hidden border border-white/25 bg-neutral-900 shadow-xl"
+  >
     <video
-      v-show="opened"
-      ref="video"
-      data-testid="peer-phone-video"
-      class="pointer-events-none absolute bottom-full left-0 mb-2 max-h-56 w-48 rounded-xl border border-white/25 bg-black object-contain"
-      autoplay
-      muted
-      playsinline
-      @playing="onPlaying"
-    />
-    <video
-      v-show="localStream"
       ref="localVideo"
       data-testid="local-phone-video"
-      class="pointer-events-none absolute bottom-full right-0 mb-2 max-h-24 w-24 -scale-x-100 rounded-xl border border-white/25 bg-black object-contain"
+      class="w-full h-full object-cover"
+      :class="localFacing === 'user' ? '-scale-x-100' : ''"
       autoplay
       muted
       playsinline
     />
     <button
-      v-if="store.activeCall?.mode === 'voice'"
       type="button"
-      data-testid="phone-video-toggle"
-      :disabled="!sharing && (store.phoneCameraBusy || store.cameraEnabled)"
-      class="rounded-xl border border-white/25 bg-white px-3 py-2 text-xs font-semibold text-neutral-950 disabled:opacity-45"
-      @click="toggleVideo"
-    >{{ sharing ? "关闭视频" : "开启视频" }}</button>
-    <button
-      type="button"
-      data-testid="peer-phone-camera-toggle"
-      class="rounded-xl border border-white/25 bg-black/70 px-3 py-2 text-xs"
-      @click="toggleReader"
-    >{{ opened ? (playing ? "关闭对方画面" : "取消连接") : "只看对方" }}</button>
-    <span v-if="shareStatus" data-testid="phone-video-status" role="status" class="rounded bg-black/70 px-2 py-1 text-xs">{{ shareStatus }}</span>
-    <span v-if="status" role="status" class="rounded bg-black/70 px-2 py-1 text-xs">{{ status }}</span>
+      aria-label="翻转手机摄像头"
+      :disabled="flipping"
+      class="absolute bottom-1.5 right-1.5 w-7 h-7 rounded-full bg-black/60 text-white backdrop-blur-md flex items-center justify-center active:scale-90 transition disabled:opacity-50"
+      @click.stop="flipLocalCamera()"
+    >
+      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182" />
+      </svg>
+    </button>
+  </div>
+
+  <!-- Compact frosted controls perched cleanly above the main bottom glass dock -->
+  <div
+    v-show="!controlsHidden"
+    class="absolute bottom-[118px] inset-x-4 safe-bottom z-[25] flex flex-col items-center gap-1.5 pointer-events-none"
+  >
+    <div v-if="shareStatus || status" class="flex flex-wrap items-center justify-center gap-1.5">
+      <span
+        v-if="shareStatus"
+        data-testid="phone-video-status"
+        role="status"
+        class="rounded-full bg-black/70 border border-white/10 px-3 py-1 text-[11px] text-neutral-100 backdrop-blur-md"
+      >
+        {{ shareStatus }}
+      </span>
+      <span
+        v-if="status"
+        role="status"
+        class="rounded-full bg-black/70 border border-white/10 px-3 py-1 text-[11px] text-neutral-100 backdrop-blur-md"
+      >
+        {{ status }}
+      </span>
+    </div>
+
+    <div class="pointer-events-auto flex flex-wrap items-center justify-center gap-2">
+      <button
+        v-if="store.activeCall?.mode === 'voice'"
+        type="button"
+        data-testid="phone-video-toggle"
+        :disabled="!sharing && (store.phoneCameraBusy || store.cameraEnabled)"
+        class="flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-medium backdrop-blur-md shadow-sm transition active:scale-95 disabled:opacity-45"
+        :class="
+          sharing
+            ? 'border-emerald-400/50 bg-emerald-500 text-neutral-950'
+            : 'border-white/25 bg-white text-neutral-950'
+        "
+        @click="toggleVideo"
+      >
+        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="2.5" y="6" width="13.5" height="12" rx="2.5" />
+          <path d="m16 10 5-3v10l-5-3" />
+        </svg>
+        <span>{{ sharing ? "关闭视频" : "开启视频" }}</span>
+      </button>
+
+      <button
+        type="button"
+        data-testid="peer-phone-camera-toggle"
+        class="flex items-center gap-1.5 rounded-full border border-white/20 bg-black/65 px-3.5 py-2 text-xs font-medium text-white backdrop-blur-md shadow-sm transition active:scale-95"
+        @click="toggleReader"
+      >
+        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M2.036 12.322a1 1 0 0 1 0-.644C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178a1 1 0 0 1 0 .644C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.964-7.178Z" />
+          <circle cx="12" cy="12" r="3" />
+        </svg>
+        <span>{{ opened ? (playing ? "关闭对方画面" : "取消连接") : "只看对方" }}</span>
+      </button>
+
+      <button
+        v-if="peerTakesMainStage"
+        type="button"
+        class="rounded-full border border-white/20 bg-black/65 px-3 py-2 text-xs font-medium text-white/90 backdrop-blur-md transition active:scale-95"
+        @click="peerFill = !peerFill"
+      >
+        {{ peerFill ? "原始比例" : "铺满屏幕" }}
+      </button>
+    </div>
   </div>
 </template>

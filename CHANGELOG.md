@@ -12,6 +12,7 @@
 - 新增中文项目文档（`README.md`、`docs/deployment.md`、`docs/release.md`、`docs/ci.md`、`apps/android-native/README.md`）与 MIT 开源协议（`LICENSE`）
 
 ### Changed
+- 全面优化 Web 端 UI 与操作体验：首页 Pocket 4 卡片避免裁剪竖拍画面并支持全屏横屏自适应、父亲端预览收起与通话记录一键回拨；通话界面统一替换为矢量 SVG 图标，双向手机视频升级为主舞台全屏/画中画展示并支持前后摄像头翻转；来电界面新增呼吸波纹动效与防连点保护，弹窗与通话全屏支持 `Escape` 键关闭
 - 重构 CI 工作流（`.github/workflows/ci.yml`），移除特定仓库 ID 绑定与日志屏蔽封装，保留完整的 Web、Android API 35 模拟器矩阵与双架构 Docker 冒烟测试并输出标准可读日志
 - 统一工作区包版本与 Android 默认版本为 `0.2.0`
 

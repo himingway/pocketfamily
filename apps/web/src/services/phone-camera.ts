@@ -1,6 +1,7 @@
 import { WhipPublisher } from "@pocketfamily/rtc-core";
 
 export type PhoneCameraError = "not-configured" | "no-route" | "denied" | "failed";
+export type PhoneCameraFacing = "user" | "environment";
 export type PhoneCameraPublisherEvents = {
   stream: (stream: MediaStream) => void;
   connected: () => void;
@@ -38,8 +39,13 @@ export async function isPhoneCameraNotConfigured(response: Response): Promise<bo
 export class PhoneCameraPublisher {
   private readonly abort = new AbortController();
   private opening = false;
+  private flipping = false;
   private closed = false;
+  private released = false;
+  private facing: PhoneCameraFacing = "user";
   private stream: MediaStream | null = null;
+  private activeTrack: MediaStreamTrack | null = null;
+  private onTrackEnded: (() => void) | null = null;
   private publisher: WhipPublisher | null = null;
 
   constructor(
@@ -50,13 +56,102 @@ export class PhoneCameraPublisher {
     private readonly events: PhoneCameraPublisherEvents,
   ) {}
 
+  get currentFacing(): PhoneCameraFacing {
+    return this.facing;
+  }
+
   start(): void {
     if (this.closed || this.opening || this.publisher) return;
     this.opening = true;
     void this.open().finally(() => {
       this.opening = false;
-      if (this.closed) this.release();
+      if (this.closed) this.releaseOnce();
     });
+  }
+
+  async flip(): Promise<PhoneCameraFacing | null> {
+    if (!this.live() || this.opening || this.flipping || !this.publisher || !navigator.mediaDevices?.getUserMedia) {
+      return null;
+    }
+    const previousFacing = this.facing;
+    const nextFacing: PhoneCameraFacing = previousFacing === "user" ? "environment" : "user";
+    this.flipping = true;
+    try {
+      await this.publisher.replaceVideoTrack(null);
+      this.stopLocalTrack();
+
+      let captured: MediaStream;
+      let resolvedFacing = nextFacing;
+      try {
+        captured = await this.captureCamera(nextFacing);
+      } catch {
+        if (!this.live()) return null;
+        captured = await this.captureCamera(previousFacing);
+        resolvedFacing = previousFacing;
+      }
+
+      if (!this.live()) {
+        captured.getTracks().forEach((track) => track.stop());
+        this.close();
+        return null;
+      }
+
+      const videoTrack = this.bindSingleVideoTrack(captured);
+      if (!videoTrack) {
+        this.fail("failed");
+        return null;
+      }
+      this.facing = resolvedFacing;
+      this.stream = captured;
+      await this.publisher.replaceVideoTrack(videoTrack);
+      this.events.stream(captured);
+      return resolvedFacing;
+    } catch {
+      if (this.live()) this.fail("failed");
+      return null;
+    } finally {
+      this.flipping = false;
+      if (this.closed) this.releaseOnce();
+    }
+  }
+
+  private async captureCamera(facingMode: PhoneCameraFacing): Promise<MediaStream> {
+    return navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        facingMode,
+        width: { ideal: 480 },
+        height: { ideal: 360 },
+        frameRate: { ideal: 15, max: 18 },
+      },
+    });
+  }
+
+  private bindSingleVideoTrack(captured: MediaStream): MediaStreamTrack | null {
+    const [videoTrack] = captured.getVideoTracks();
+    for (const track of captured.getTracks()) {
+      if (track === videoTrack) continue;
+      track.stop();
+      captured.removeTrack(track);
+    }
+    if (!videoTrack || videoTrack.readyState !== "live") {
+      return null;
+    }
+    const endedHandler = () => this.fail("failed");
+    this.activeTrack = videoTrack;
+    this.onTrackEnded = endedHandler;
+    videoTrack.addEventListener("ended", endedHandler, { once: true });
+    return videoTrack;
+  }
+
+  private stopLocalTrack(): void {
+    if (this.activeTrack && this.onTrackEnded) {
+      this.activeTrack.removeEventListener("ended", this.onTrackEnded);
+    }
+    this.activeTrack = null;
+    this.onTrackEnded = null;
+    this.stream?.getTracks().forEach((track) => track.stop());
+    this.stream = null;
   }
 
   private async open(): Promise<void> {
@@ -79,31 +174,18 @@ export class PhoneCameraPublisher {
 
     try {
       if (!this.live() || !navigator.mediaDevices?.getUserMedia) { this.fail("failed"); return; }
-      const captured = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: {
-          facingMode: "user",
-          width: { ideal: 480 }, height: { ideal: 360 },
-          frameRate: { ideal: 15, max: 18 },
-        },
-      });
+      const captured = await this.captureCamera(this.facing);
       if (!this.live()) {
         captured.getTracks().forEach((track) => track.stop());
         this.close();
         return;
       }
-      const [videoTrack] = captured.getVideoTracks();
-      for (const track of captured.getTracks()) {
-        if (track === videoTrack) continue;
-        track.stop();
-        captured.removeTrack(track);
-      }
-      if (!videoTrack || videoTrack.readyState !== "live") {
+      const videoTrack = this.bindSingleVideoTrack(captured);
+      if (!videoTrack) {
         this.fail("failed");
         return;
       }
       this.stream = captured;
-      videoTrack.addEventListener("ended", () => this.fail("failed"), { once: true });
       this.events.stream(this.stream);
       this.publisher = new WhipPublisher({
         endpointUrl: this.endpoint,
@@ -126,6 +208,12 @@ export class PhoneCameraPublisher {
 
   private live(): boolean { return !this.closed && this.current(); }
 
+  private releaseOnce(): void {
+    if (this.released) return;
+    this.released = true;
+    this.release();
+  }
+
   private fail(reason: PhoneCameraError): void {
     const visible = this.live();
     this.close();
@@ -136,12 +224,11 @@ export class PhoneCameraPublisher {
     if (this.closed) return;
     this.closed = true;
     this.abort.abort();
-    this.stream?.getTracks().forEach((track) => track.stop());
-    this.stream = null;
+    this.stopLocalTrack();
     this.publisher?.close();
     this.publisher = null;
-    // An OS permission prompt may not be cancellable. Keep the capture slot
+    // An OS permission prompt or flip may not be cancellable. Keep the capture slot
     // reserved until its late tracks have been stopped, even after navigation.
-    if (!this.opening) this.release();
+    if (!this.opening && !this.flipping) this.releaseOnce();
   }
 }

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import type { CallMode } from "@pocketfamily/shared";
 import { useAppStore } from "../stores/app";
 import {
   canUseElementFullscreen,
@@ -34,6 +35,11 @@ const canNativeVideoFs = computed(
   () => !elementFsActive.value && canUseVideoNativeFullscreen(previewVideoRef.value),
 );
 
+function isPocket4VideoLandscape(): boolean {
+  const v = previewVideoRef.value;
+  return Boolean(v && v.videoWidth > 0 && v.videoHeight > 0 && v.videoWidth > v.videoHeight);
+}
+
 function clearFsControlsTimer() {
   if (fsControlsTimer !== null) {
     clearTimeout(fsControlsTimer);
@@ -66,6 +72,7 @@ function handleVideoTap() {
 
 async function enterPocket4Fullscreen() {
   if (!store.shouldWatchPocket4 || !store.pocket4Stream) return;
+  const preferLandscape = isPocket4VideoLandscape();
   previousBodyOverflow = document.body.style.overflow;
   document.body.style.overflow = "hidden";
   isPocket4Fullscreen.value = true;
@@ -73,10 +80,19 @@ async function enterPocket4Fullscreen() {
   scheduleHideFsControls();
 
   if (canUseElementFullscreen(pocket4StageRef.value)) {
-    const entered = await enterElementFullscreen(pocket4StageRef.value, true);
+    const entered = await enterElementFullscreen(pocket4StageRef.value, preferLandscape);
     elementFsActive.value = entered;
   } else {
     elementFsActive.value = false;
+  }
+
+  // If browser/OS rotation lock kept the viewport portrait while the Pocket 4 feed is landscape,
+  // automatically apply 90-degree widescreen CSS rotation so fullscreen fills the screen immediately.
+  if (typeof window !== "undefined") {
+    isPortrait.value = window.innerHeight >= window.innerWidth;
+  }
+  if (isPocket4Fullscreen.value && isPortrait.value && preferLandscape) {
+    rotatedLandscape.value = true;
   }
 }
 
@@ -116,6 +132,12 @@ function openNativeIosFullscreen() {
 async function startExternalCallFromFullscreen() {
   await exitPocket4Fullscreen();
   store.initiateCall("external");
+}
+
+function redialFromHistory(mode: CallMode) {
+  const targetMode: CallMode =
+    mode === "external" && !store.presence.pocket4Online ? "voice" : mode;
+  store.initiateCall(targetMode);
 }
 
 function handleFullscreenChange() {
@@ -245,13 +267,13 @@ onBeforeUnmount(() => {
       >
         <div class="flex items-center gap-2">
           <span class="text-lg font-semibold tracking-tight">PocketFamily</span>
-          <span class="text-[11px] px-2 py-0.5 rounded-full pf-muted-surface" style="color: var(--pf-muted)">
+          <span class="text-[11px] px-2 py-0.5 rounded-full pf-muted-surface font-medium" style="color: var(--pf-muted)">
             {{ myRoleLabel }}
           </span>
         </div>
         <div class="flex items-center gap-1.5 mt-0.5 text-xs" style="color: var(--pf-muted)">
           <span
-            class="inline-block w-2 h-2 rounded-full"
+            class="inline-block w-2 h-2 rounded-full transition-colors"
             :style="{ background: store.wsConnected ? (store.peerOnline ? 'var(--pf-ok)' : 'var(--pf-warn)') : 'var(--pf-muted)' }"
           />
           <span v-if="!store.wsConnected">正在连接家庭空间...</span>
@@ -264,16 +286,22 @@ onBeforeUnmount(() => {
         <button
           type="button"
           aria-label="切换深浅色主题"
-          class="w-10 h-10 rounded-full pf-card flex items-center justify-center"
+          class="w-10 h-10 rounded-full pf-card flex items-center justify-center transition active:scale-95"
           @click="store.toggleTheme()"
         >
-          <span class="text-sm">{{ store.theme === "dark" ? "☀" : "☾" }}</span>
+          <svg v-if="store.theme === 'dark'" class="w-4.5 h-4.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="12" cy="12" r="4" />
+            <path stroke-linecap="round" d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" />
+          </svg>
+          <svg v-else class="w-4.5 h-4.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z" />
+          </svg>
         </button>
         <button
           type="button"
           aria-label="设置"
           data-testid="open-settings-btn"
-          class="w-10 h-10 rounded-full pf-card flex items-center justify-center"
+          class="w-10 h-10 rounded-full pf-card flex items-center justify-center transition active:scale-95"
           @click="store.settingsOpen = true"
         >
           <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -295,7 +323,7 @@ onBeforeUnmount(() => {
 
     <!-- Main Hero Card: DJI Pocket 4 External Camera Live -->
     <section
-      class="mt-4 pf-card rounded-3xl shadow-sm"
+      class="mt-3 pf-card rounded-3xl shadow-sm"
       :class="isPocket4Fullscreen ? '' : 'overflow-hidden'"
     >
       <div
@@ -325,11 +353,9 @@ onBeforeUnmount(() => {
             playsinline
             :muted="store.pocket4AudioMuted"
             :class="
-              isPocket4Fullscreen
-                ? fillScreen
-                  ? 'w-full h-full object-cover'
-                  : 'w-full h-full object-contain'
-                : 'w-full h-full object-cover'
+              isPocket4Fullscreen && fillScreen
+                ? 'w-full h-full object-cover'
+                : 'w-full h-full object-contain bg-black'
             "
           />
         </div>
@@ -344,11 +370,19 @@ onBeforeUnmount(() => {
           <span>Pocket 4 直播中</span>
         </div>
 
-        <!-- Normal card bottom-right controls: Audio + Fullscreen -->
+        <!-- Normal card bottom-right controls: Dad preview hide + Audio + Fullscreen -->
         <div
           v-if="store.shouldWatchPocket4 && store.pocket4Stream && !isPocket4Fullscreen"
-          class="absolute bottom-3 right-3 flex items-center gap-2"
+          class="absolute bottom-3 right-3 flex items-center gap-1.5"
         >
+          <button
+            v-if="store.myRole === 'dad' && store.pocket4UserWatchEnabled"
+            type="button"
+            class="px-2.5 py-1.5 rounded-full text-xs font-medium bg-black/60 text-white/90 backdrop-blur-md active:scale-95 transition"
+            @click="store.toggleDadPocket4Preview()"
+          >
+            收起预览
+          </button>
           <button
             v-if="store.pocket4HasAudioTrack"
             type="button"
@@ -362,7 +396,7 @@ onBeforeUnmount(() => {
             type="button"
             data-testid="home-pocket4-fullscreen-btn"
             aria-label="全屏观看 Pocket 4"
-            class="flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-medium bg-black/65 text-white backdrop-blur-md active:scale-95 transition"
+            class="flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-medium bg-black/70 text-white backdrop-blur-md active:scale-95 transition"
             @click="enterPocket4Fullscreen()"
           >
             <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -476,7 +510,7 @@ onBeforeUnmount(() => {
           <p class="text-xs text-neutral-400 mt-1 mb-3">默认关闭本地回看以节省流量</p>
           <button
             type="button"
-            class="px-4 py-2 rounded-full text-xs font-medium bg-white/15 text-white hover:bg-white/25"
+            class="px-4 py-2 rounded-full text-xs font-medium bg-white/15 text-white hover:bg-white/25 transition active:scale-95"
             @click="store.toggleDadPocket4Preview()"
           >
             预览 Pocket 4 画面
@@ -485,19 +519,20 @@ onBeforeUnmount(() => {
 
         <div
           v-else-if="store.shouldWatchPocket4 && !store.pocket4Stream"
-          class="text-xs text-neutral-300"
+          class="flex items-center gap-2 text-xs text-neutral-300"
         >
-          正在加载高清画面...
+          <span class="inline-block w-4 h-4 rounded-full border-2 border-white/25 border-t-white animate-spin" />
+          <span>正在加载高清画面...</span>
         </div>
       </div>
 
       <!-- Primary Action Footer inside Hero Card -->
       <div class="p-4 flex items-center justify-between gap-3">
-        <div>
+        <div class="min-w-0">
           <p class="text-sm font-semibold">
             {{ store.presence.pocket4Online ? "一起看外置高清画面" : "随时一键联系家人" }}
           </p>
-          <p class="text-xs mt-0.5" style="color: var(--pf-muted)">
+          <p class="text-xs mt-0.5 truncate" style="color: var(--pf-muted)">
             {{ store.presence.pocket4Online ? "主画面高清无转码 · 语音实时互动" : "语音优先 · 手机视频随心切换" }}
           </p>
         </div>
@@ -505,7 +540,7 @@ onBeforeUnmount(() => {
           v-if="store.presence.pocket4Online"
           type="button"
           data-testid="call-external-btn"
-          class="shrink-0 h-11 px-4 rounded-2xl text-sm font-medium pf-btn-accent transition active:scale-[0.98]"
+          class="shrink-0 h-11 px-4 rounded-2xl text-sm font-medium pf-btn-accent shadow-sm transition active:scale-[0.98]"
           @click="store.initiateCall('external')"
         >
           外置镜头通话
@@ -518,7 +553,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         data-testid="call-video-btn"
-        class="pf-card rounded-3xl p-4 text-left flex flex-col justify-between h-28 transition active:scale-[0.98] shadow-sm"
+        class="pf-card rounded-3xl p-4 text-left flex flex-col justify-between h-28 transition active:scale-[0.98] shadow-sm hover:shadow"
         @click="store.initiateCall('video')"
       >
         <div class="w-10 h-10 rounded-2xl flex items-center justify-center" style="background: rgba(217, 107, 67, 0.14); color: var(--pf-accent)">
@@ -536,7 +571,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         data-testid="call-voice-btn"
-        class="pf-card rounded-3xl p-4 text-left flex flex-col justify-between h-28 transition active:scale-[0.98] shadow-sm"
+        class="pf-card rounded-3xl p-4 text-left flex flex-col justify-between h-28 transition active:scale-[0.98] shadow-sm hover:shadow"
         @click="store.initiateCall('voice')"
       >
         <div class="w-10 h-10 rounded-2xl flex items-center justify-center" style="background: rgba(16, 185, 129, 0.14); color: var(--pf-ok)">
@@ -551,37 +586,68 @@ onBeforeUnmount(() => {
       </button>
     </section>
 
-    <!-- Gentle Recent Activity (Minimalist, Warm, Non-technical) -->
+    <!-- Gentle Recent Activity with Quick Redial -->
     <section class="mt-6">
       <h2 class="text-xs font-medium px-1 mb-2.5" style="color: var(--pf-muted)">最近联系</h2>
       <div v-if="store.callHistory.length === 0" class="pf-card rounded-3xl px-4 py-6 text-center text-xs" style="color: var(--pf-muted)">
         还没有通话记录，随时点击上方按钮开始
       </div>
-      <ul v-else class="pf-card rounded-3xl divide-y" style="border-color: var(--pf-border)">
+      <ul v-else class="pf-card rounded-3xl divide-y overflow-hidden" style="border-color: var(--pf-border)">
         <li
           v-for="item in store.callHistory.slice(0, 6)"
           :key="item.id"
-          class="px-4 py-3 flex items-center justify-between text-sm"
+          class="px-4 py-3 flex items-center justify-between gap-3 text-sm"
           style="border-color: var(--pf-border)"
         >
-          <div>
-            <p class="font-medium flex items-center gap-1.5">
-              <span>{{ modeLabel(item.mode) }}</span>
-              <span
-                v-if="item.missed"
-                class="text-[11px] px-2 py-0.5 rounded-full"
-                style="background: rgba(220, 38, 38, 0.1); color: var(--pf-danger)"
-              >
-                未接
-              </span>
-            </p>
-            <p class="text-xs mt-0.5" style="color: var(--pf-muted)">
-              {{ item.callerRole === store.myRole ? "我发起" : "对方发起" }} · {{ formatCallTime(item.startedAt) }}
-            </p>
+          <div class="flex items-center gap-3 min-w-0">
+            <span
+              class="w-9 h-9 rounded-2xl shrink-0 flex items-center justify-center"
+              :style="
+                item.missed
+                  ? 'background: rgba(220, 38, 38, 0.1); color: var(--pf-danger)'
+                  : 'background: var(--pf-surface-muted); color: var(--pf-muted)'
+              "
+            >
+              <svg v-if="item.callerRole === store.myRole" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M7 17 17 7m0 0H9m8 0v8" />
+              </svg>
+              <svg v-else class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M17 7 7 17m0 0h8m-8 0V9" />
+              </svg>
+            </span>
+            <div class="min-w-0">
+              <p class="font-medium flex items-center gap-1.5">
+                <span class="truncate">{{ modeLabel(item.mode) }}</span>
+                <span
+                  v-if="item.missed"
+                  class="text-[11px] px-2 py-0.5 rounded-full shrink-0"
+                  style="background: rgba(220, 38, 38, 0.1); color: var(--pf-danger)"
+                >
+                  未接
+                </span>
+              </p>
+              <p class="text-xs mt-0.5" style="color: var(--pf-muted)">
+                {{ item.callerRole === store.myRole ? "我发起" : "对方发起" }} · {{ formatCallTime(item.startedAt) }}
+              </p>
+            </div>
           </div>
-          <span class="text-xs font-medium" style="color: var(--pf-muted)">
-            {{ formatDuration(item) }}
-          </span>
+
+          <div class="flex items-center gap-2 shrink-0">
+            <span class="text-xs font-medium tabular-nums" style="color: var(--pf-muted)">
+              {{ formatDuration(item) }}
+            </span>
+            <button
+              type="button"
+              :aria-label="`回拨${modeLabel(item.mode)}`"
+              class="w-8 h-8 rounded-full pf-muted-surface flex items-center justify-center transition active:scale-90"
+              style="color: var(--pf-ok)"
+              @click="redialFromHistory(item.mode)"
+            >
+              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M2.25 6.75c0 8.284 6.716 15 15 15h2.25a2.25 2.25 0 0 0 2.25-2.25v-1.372c0-.516-.351-.966-.852-1.091l-4.423-1.106c-.44-.11-.902.055-1.173.417l-.97 1.293c-.282.376-.769.542-1.21.38a12.035 12.035 0 0 1-7.143-7.143c-.162-.441.004-.928.38-1.21l1.293-.97c.363-.271.527-.734.417-1.173L6.963 3.102a1.125 1.125 0 0 0-1.091-.852H4.5A2.25 2.25 0 0 0 2.25 4.5v2.25Z" />
+              </svg>
+            </button>
+          </div>
         </li>
       </ul>
     </section>
