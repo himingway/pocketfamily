@@ -102,10 +102,10 @@ public final class PocketWatchTest {
                 change("start");
                 playing(app);
 
-                checkFullscreen(app, automation);
+                checkFullscreen(app);
                 assertTrue(button(app, "全屏", true));
-                await("Fullscreen before pressing Home", 8,
-                        () -> button(app, "退出全屏", false) && coversUsableWindow(app));
+                await("Fullscreen before pressing Home", 12,
+                        () -> landscape(app) && button(app, "退出全屏", false) && coversUsableWindow(app));
                 shell("input keyevent KEYCODE_HOME");
                 await("Home must stop the foreground Activity", 12,
                         () -> app.getState() == Lifecycle.State.CREATED);
@@ -143,7 +143,7 @@ public final class PocketWatchTest {
         }
     }
 
-    private void checkFullscreen(ActivityScenario<MainActivity> app, UiAutomation automation) throws Exception {
+    private void checkFullscreen(ActivityScenario<MainActivity> app) throws Exception {
         assertTrue(button(app, "关闭 Pocket 4", false));
         int portraitInline = surfaceSize(app).height();
         var original = new AtomicReference<SurfaceView>();
@@ -156,29 +156,35 @@ public final class PocketWatchTest {
         int viewer = readState().getInt("viewerOrdinal");
         assertTrue(viewer > 0);
         assertTrue(button(app, "全屏", true));
-        await("Fullscreen shows an explicit exit and fills the portrait window", 10,
-                () -> button(app, "退出全屏", false) && coversUsableWindow(app));
+        await("Landscape Pocket fullscreen rotates to landscape even with portrait rotation lock", 12,
+                () -> landscape(app) && button(app, "竖屏", false) && button(app, "退出全屏", false) && coversUsableWindow(app));
         assertTrue("Fullscreen must enlarge the renderer", surfaceSize(app).height() > portraitInline);
         assertFalse(button(app, "结束 / 拒接", false));
         checkUnchangedPreview(app, originalUi.get(), original.get(), viewer);
 
-        assertTrue(automation.setRotation(UiAutomation.ROTATION_FREEZE_90));
-        await("Fullscreen responds to landscape rotation", 12, () -> landscape(app) && coversUsableWindow(app));
+        tapVisibleControl(app, "竖屏");
+        await("Rotate control switches fullscreen to portrait", 12,
+                () -> !landscape(app) && button(app, "横屏", false) && coversUsableWindow(app));
         checkUnchangedPreview(app, originalUi.get(), original.get(), viewer);
+
+        tapVisibleControl(app, "横屏");
+        await("Rotate control switches fullscreen back to landscape", 12,
+                () -> landscape(app) && button(app, "竖屏", false) && coversUsableWindow(app));
+        checkUnchangedPreview(app, originalUi.get(), original.get(), viewer);
+
         tapVisibleControl(app, "退出全屏");
-        await("An actual Exit touch restores the usable landscape controls", 12,
-                () -> button(app, "全屏", false) && !coversUsableWindow(app));
+        await("An actual Exit touch exits fullscreen and restores portrait", 12,
+                () -> !landscape(app) && button(app, "全屏", false) && !coversUsableWindow(app));
         checkUnchangedPreview(app, originalUi.get(), original.get(), viewer);
 
         assertTrue(button(app, "全屏", true));
-        await("Fullscreen can be opened again", 8, () -> coversUsableWindow(app));
-        assertTrue(automation.setRotation(UiAutomation.ROTATION_FREEZE_0));
-        await("Fullscreen responds back to portrait", 12, () -> !landscape(app) && coversUsableWindow(app));
+        await("Fullscreen can be opened again in landscape", 12,
+                () -> landscape(app) && button(app, "退出全屏", false) && coversUsableWindow(app));
         checkUnchangedPreview(app, originalUi.get(), original.get(), viewer);
         await("Window is focused for normal Android Back", 12, () -> button(app, "退出全屏", false));
         shell("input keyevent KEYCODE_BACK");
-        await("System Back collapses fullscreen instead of leaving the app", 12,
-                () -> app.getState() == Lifecycle.State.RESUMED && button(app, "全屏", false) && !coversUsableWindow(app));
+        await("System Back collapses fullscreen and restores portrait instead of leaving the app", 12,
+                () -> app.getState() == Lifecycle.State.RESUMED && !landscape(app) && button(app, "全屏", false) && !coversUsableWindow(app));
         checkUnchangedPreview(app, originalUi.get(), original.get(), viewer);
         noCapture();
     }

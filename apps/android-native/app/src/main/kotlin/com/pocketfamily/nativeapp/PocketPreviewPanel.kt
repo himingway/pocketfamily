@@ -20,6 +20,7 @@ internal class PocketPreviewPanel(
     private val label: TextView,
     private val button: Button,
     private val onWatchChanged: (Boolean) -> Unit,
+    private val onVideoOrientationChanged: (Boolean) -> Unit = {},
 ) {
     private val main = Handler(Looper.getMainLooper())
     private var binder: VoiceCallService.LocalBinder? = null
@@ -31,6 +32,8 @@ internal class PocketPreviewPanel(
     private var timer: Runnable? = null
 
     val isWatching: Boolean get() = requested
+    var isLandscapeVideo: Boolean = false
+        private set
 
     fun toggle(source: VoiceCallService.LocalBinder?) {
         if (requested) stop()
@@ -65,7 +68,17 @@ internal class PocketPreviewPanel(
                     main.post { if (requested && attempt == generation) show("正在播放 Pocket 4") }
                 }
 
-                override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) = Unit
+                override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) {
+                    val rotatedWidth = if (rotation % 180 == 0) width else height
+                    val rotatedHeight = if (rotation % 180 == 0) height else width
+                    val landscape = rotatedWidth > rotatedHeight
+                    main.post {
+                        if (requested && attempt == generation) {
+                            isLandscapeVideo = landscape
+                            onVideoOrientationChanged(landscape)
+                        }
+                    }
+                }
             })
             surfaceInitialized = true
             surface.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
@@ -131,6 +144,7 @@ internal class PocketPreviewPanel(
 
     private fun endAttempt() {
         ++generation
+        isLandscapeVideo = false
         timer?.let(main::removeCallbacks)
         timer = null
         stream?.let { active ->

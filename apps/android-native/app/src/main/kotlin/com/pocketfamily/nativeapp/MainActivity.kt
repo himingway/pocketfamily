@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
@@ -36,6 +37,7 @@ class MainActivity : Activity() {
     private lateinit var settingsToggle: Button
     private lateinit var pairedHost: TextView
     private var removeFullscreenBack: (() -> Unit)? = null
+    private var fullscreenOrientationManual = false
     private lateinit var origin: EditText
     private lateinit var invite: EditText
     private lateinit var label: TextView
@@ -102,12 +104,20 @@ class MainActivity : Activity() {
 
     private fun build() {
         home = FamilyHomeView(this, watch = { preview.toggle(session) },
-            expand = { setPocketFullscreen(true) }, collapse = { setPocketFullscreen(false) })
-        preview = PocketPreviewPanel(home.surface, home.status, home.watchButton) { requested ->
-            home.updateWatching(requested)
-            if (!requested) setPocketFullscreen(false)
-            updateKeepScreenOn()
-        }
+            expand = { setPocketFullscreen(true) }, collapse = { setPocketFullscreen(false) },
+            rotate = { toggleFullscreenOrientation() })
+        preview = PocketPreviewPanel(home.surface, home.status, home.watchButton,
+            onWatchChanged = { requested ->
+                home.updateWatching(requested)
+                if (!requested) setPocketFullscreen(false)
+                updateKeepScreenOn()
+            },
+            onVideoOrientationChanged = { landscape ->
+                if (home.expanded && !fullscreenOrientationManual && landscape &&
+                    resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE) {
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
+            })
         home.watchButton.isEnabled = false
         label = home.copy("正在读取本地配对…").apply {
             tag = "native_pairing_status"
@@ -232,6 +242,12 @@ class MainActivity : Activity() {
     private fun setPocketFullscreen(expanded: Boolean) {
         if (home.expanded == expanded || (expanded && (!visible || !preview.isWatching))) return
         home.setExpanded(expanded)
+        fullscreenOrientationManual = false
+        requestedOrientation = when {
+            expanded && preview.isLandscapeVideo -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            !expanded -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            else -> requestedOrientation
+        }
         styleSystemBars()
         removeFullscreenBack?.invoke()
         removeFullscreenBack = null
@@ -243,6 +259,14 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun toggleFullscreenOrientation() {
+        if (!home.expanded) return
+        fullscreenOrientationManual = true
+        val wide = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        requestedOrientation = if (wide) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    }
+
     @Deprecated("Called on Android 12L and older")
     override fun onBackPressed() {
         if (home.expanded) setPocketFullscreen(false)
@@ -251,7 +275,8 @@ class MainActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        home.reflow()
+        home.reflow(newConfig)
+        styleSystemBars()
         home.root.requestApplyInsets()
     }
 

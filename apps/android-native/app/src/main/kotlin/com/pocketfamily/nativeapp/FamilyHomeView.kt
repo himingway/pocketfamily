@@ -34,6 +34,7 @@ internal class FamilyHomeView(
     watch: () -> Unit,
     expand: () -> Unit,
     collapse: () -> Unit,
+    rotate: () -> Unit,
 ) {
     enum class Tone { PRIMARY, SECONDARY, DANGER, ON_VIDEO }
 
@@ -68,9 +69,16 @@ internal class FamilyHomeView(
     private val expandButton = makeButton("全屏", Tone.ON_VIDEO, expand).apply {
         contentDescription = "全屏观看 Pocket 4"
     }
+    private val fullscreenControls = LinearLayout(activity).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        visibility = View.GONE
+    }
+    private val rotateButton = makeButton("横屏", Tone.ON_VIDEO, rotate).apply {
+        contentDescription = "切换为横屏观看"
+    }
     private val exitButton = makeButton("退出全屏", Tone.ON_VIDEO, collapse).apply {
         contentDescription = "退出 Pocket 4 全屏"
-        visibility = View.GONE
     }
     var expanded = false
         private set
@@ -111,7 +119,11 @@ internal class FamilyHomeView(
         }
         media.addView(liveBadge, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
         media.addView(status, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
-        media.addView(exitButton, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END))
+        fullscreenControls.addView(rotateButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        fullscreenControls.addView(exitButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            marginStart = dp(8)
+        })
+        media.addView(fullscreenControls, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END))
         hero.addView(watchActions, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         watchActions.setPadding(dp(14), dp(3), dp(14), dp(13))
         watchActions.addView(watchButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
@@ -140,7 +152,7 @@ internal class FamilyHomeView(
 
     fun setExpanded(next: Boolean) {
         if (expanded == next) return
-        val moveFocus = if (next) expandButton.hasFocus() else exitButton.hasFocus()
+        val moveFocus = if (next) expandButton.hasFocus() else (exitButton.hasFocus() || rotateButton.hasFocus())
         expanded = next
         media.accessibilityPaneTitle = if (next) "Pocket 4 全屏" else null
         updateState()
@@ -152,9 +164,10 @@ internal class FamilyHomeView(
         root.requestApplyInsets()
     }
 
-    fun reflow() {
-        val config = activity.resources.configuration
+    fun reflow(config: Configuration = activity.resources.configuration) {
         val wide = config.orientation == Configuration.ORIENTATION_LANDSCAPE
+        rotateButton.text = if (wide) "竖屏" else "横屏"
+        rotateButton.contentDescription = if (wide) "切换为竖屏观看" else "切换为横屏观看"
         panes.orientation = if (wide && paired && !expanded) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
         val inlineHeight = (config.screenHeightDp * .35f).roundToInt().coerceIn(142, 270)
         hero.layoutParams = when {
@@ -194,10 +207,10 @@ internal class FamilyHomeView(
         live.marginStart = dp(14)
         live.topMargin = dp(11)
         liveBadge.layoutParams = live
-        val exit = exitButton.layoutParams as FrameLayout.LayoutParams
-        exit.marginEnd = dp(12)
-        exit.topMargin = dp(8)
-        exitButton.layoutParams = exit
+        val controls = fullscreenControls.layoutParams as FrameLayout.LayoutParams
+        controls.marginEnd = dp(12)
+        controls.topMargin = dp(8)
+        fullscreenControls.layoutParams = controls
         val info = status.layoutParams as FrameLayout.LayoutParams
         info.marginStart = dp(12)
         info.marginEnd = dp(12)
@@ -209,7 +222,7 @@ internal class FamilyHomeView(
         brand.visibility = if (expanded) View.GONE else View.VISIBLE
         watchActions.visibility = if (expanded) View.GONE else View.VISIBLE
         expandButton.visibility = if (requested && !expanded) View.VISIBLE else View.GONE
-        exitButton.visibility = if (expanded) View.VISIBLE else View.GONE
+        fullscreenControls.visibility = if (expanded) View.VISIBLE else View.GONE
         hero.visibility = if (paired || expanded) View.VISIBLE else View.GONE
         scroll.visibility = if (expanded) View.GONE else View.VISIBLE
         brand.setPadding(0, 0, 0, dp(13))
