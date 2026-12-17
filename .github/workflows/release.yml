@@ -72,7 +72,7 @@ jobs:
               echo "::error::正式发版仅允许在 main 分支或对应的目标标签上执行（当前 ref: $REF）。"
               exit 1
             fi
-            existing_commit=$(git rev-parse "refs/tags/${raw}^{commit}" 2>/dev/null || true)
+            existing_commit=$(git rev-parse --verify --quiet "refs/tags/${raw}^{commit}" || true)
             if [[ -n "$existing_commit" && "$existing_commit" != "$GITHUB_SHA" ]]; then
               echo "::error::标签 ${raw} 已存在且指向其他提交（${existing_commit}），已中止以防覆盖历史版本。"
               exit 1
