@@ -16,6 +16,8 @@ interface ConnectedClient {
   deviceId: string;
   role: MemberRole;
   connectedAt: number;
+  voiceOnly: boolean;
+  responsive: boolean;
 }
 
 export interface WsHubOptions {
@@ -23,6 +25,11 @@ export interface WsHubOptions {
   callManager: CallManager;
   rtcProxy: RtcSignalingProxy;
   mediamtxApi: MediaMtxApiClient;
+}
+
+function isCallAttemptId(value: unknown): value is string {
+  return typeof value === "string" &&
+    /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
 }
 
 function isCallMode(value: unknown): value is CallMode {
@@ -41,6 +48,7 @@ export class WsHub {
   private readonly mediamtxApi: MediaMtxApiClient;
 
   private readonly clients = new Map<MemberRole, ConnectedClient>();
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private readonly lastDeviceByRole = new Map<MemberRole, string>();
 
   constructor(options: WsHubOptions) {
@@ -50,19 +58,22 @@ export class WsHub {
     this.mediamtxApi = options.mediamtxApi;
   }
 
-  getPresenceSnapshot(): PresenceSnapshot {
+  getPresenceSnapshot(deviceId?: string): PresenceSnapshot {
     const p4 = this.mediamtxApi.pocket4Status;
     return {
       dadOnline: this.clients.has("dad"),
       homeOnline: this.clients.has("home"),
       pocket4Online: p4.online,
       pocket4ReadySince: p4.readySince,
-      activeCall: this.callManager.currentCall,
+      dadVoiceOnly: this.clients.get("dad")?.voiceOnly ?? false,
+      homeVoiceOnly: this.clients.get("home")?.voiceOnly ?? false,
+      capabilities: { callAttemptId: true },
+      activeCall: this.callManager.currentCallForDevice(deviceId),
       serverTime: Date.now(),
     };
   }
 
-  registerConnection(socket: WebSocket, deviceId: string, role: MemberRole): void {
+  registerConnection(socket: WebSocket, deviceId: string, role: MemberRole, voiceOnly = false): void {
     const existing = this.clients.get(role);
     if (existing) {
       this.send(existing.socket, {
@@ -86,12 +97,16 @@ export class WsHub {
       deviceId,
       role,
       connectedAt: Date.now(),
+      voiceOnly,
+      responsive: true,
     };
     this.clients.set(role, entry);
     this.lastDeviceByRole.set(role, deviceId);
     this.db.touchDevice(deviceId);
     this.callManager.handlePeerReconnected(role);
 
+    socket.on("pong", () => { entry.responsive = true; });
+    this.startHeartbeat();
     socket.on("message", (raw: Buffer | string) => {
       this.handleMessage(entry, raw.toString("utf8"));
     });
@@ -101,6 +116,7 @@ export class WsHub {
         this.clients.delete(role);
         this.callManager.handlePeerDisconnected(role);
         this.broadcastPresence();
+        if (this.clients.size === 0) this.stopHeartbeat();
       }
     });
 
@@ -150,21 +166,19 @@ export class WsHub {
       this.lastDeviceByRole.delete(affectedRole);
     }
     if (!terminatedActiveCall) this.broadcastPresence();
+    if (this.clients.size === 0) this.stopHeartbeat();
   }
 
   broadcastPresence(): void {
-    const msg: ServerWsMessage = {
-      type: "presence:sync",
-      presence: this.getPresenceSnapshot(),
-    };
-    this.broadcast(msg);
+    for (const client of this.clients.values()) {
+      this.send(client.socket, { type: "presence:sync", presence: this.getPresenceSnapshot(client.deviceId) });
+    }
   }
 
   broadcastCallState(): void {
-    this.broadcast({
-      type: "call:state",
-      call: this.callManager.currentCall,
-    });
+    for (const client of this.clients.values()) {
+      this.send(client.socket, { type: "call:state", call: this.callManager.currentCallForDevice(client.deviceId) });
+    }
     this.broadcastPresence();
   }
 
@@ -177,6 +191,7 @@ export class WsHub {
   }
 
   closeAll(): void {
+    this.stopHeartbeat();
     for (const client of this.clients.values()) {
       try {
         client.socket.close(1001, "server shutting down");
@@ -185,6 +200,29 @@ export class WsHub {
       }
     }
     this.clients.clear();
+  }
+
+  private startHeartbeat(): void {
+    if (this.heartbeatTimer !== null) return;
+    this.heartbeatTimer = setInterval(() => {
+      for (const client of this.clients.values()) {
+        if (client.socket.readyState !== 1) continue; // WebSocket.OPEN
+        if (!client.responsive) {
+          client.socket.terminate();
+          continue;
+        }
+        client.responsive = false;
+        client.socket.ping(undefined, false, (error) => {
+          if (error) client.socket.terminate();
+        });
+      }
+    }, 30_000);
+    this.heartbeatTimer.unref();
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
   }
 
   private handleMessage(client: ConnectedClient, raw: string): void {
@@ -235,7 +273,21 @@ export class WsHub {
           if (!isCallMode(parsed.mode)) {
             throw new CallError("INVALID_MODE", "Call mode must be external, video, or voice");
           }
-          this.callManager.initiate(client.role, parsed.mode);
+          if (parsed.attemptId !== undefined && !isCallAttemptId(parsed.attemptId)) {
+            throw new CallError("INVALID_ARGUMENT", "attemptId must be a UUID");
+          }
+          this.callManager.initiate(
+            client.role, this.compatibleMode(parsed.mode), Date.now(),
+            parsed.attemptId ? { id: parsed.attemptId, deviceId: client.deviceId } : undefined,
+          );
+          break;
+
+        case "call:cancel_attempt":
+          if (!isCallAttemptId(parsed.attemptId)) {
+            throw new CallError("INVALID_ARGUMENT", "attemptId must be a UUID");
+          }
+          this.callManager.cancelAttempt(client.role, client.deviceId, parsed.attemptId);
+          this.send(client.socket, { type: "call:attempt_cancelled", attemptId: parsed.attemptId });
           break;
 
         case "call:accept":
@@ -270,7 +322,7 @@ export class WsHub {
           if (typeof parsed.callId !== "string" || !isCallMode(parsed.mode)) {
             throw new CallError("INVALID_ARGUMENT", "Valid callId and mode are required");
           }
-          this.callManager.switchMode(client.role, parsed.callId, parsed.mode);
+          this.callManager.switchMode(client.role, parsed.callId, this.compatibleMode(parsed.mode));
           break;
 
         case "call:media_state":
@@ -305,6 +357,11 @@ export class WsHub {
         });
       }
     }
+  }
+
+  private compatibleMode(requested: CallMode): CallMode {
+    return this.clients.get("dad")?.voiceOnly || this.clients.get("home")?.voiceOnly
+      ? "voice" : requested;
   }
 
   private broadcast(message: ServerWsMessage): void {

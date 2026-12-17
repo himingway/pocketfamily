@@ -437,7 +437,7 @@ export async function buildServerApp(options: BuildAppOptions): Promise<PocketFa
   app.get("/api/presence", async (req, reply) => {
     const auth = requireAuth(req, reply);
     if (!auth) return;
-    return reply.code(200).send(wsHub.getPresenceSnapshot());
+    return reply.code(200).send(wsHub.getPresenceSnapshot(auth.sub));
   });
 
   app.get("/api/calls/history", async (req, reply) => {
@@ -543,7 +543,8 @@ export async function buildServerApp(options: BuildAppOptions): Promise<PocketFa
       socket.close(4001, "invalid or revoked token");
       return;
     }
-    wsHub.registerConnection(socket, payload.sub, payload.role);
+    const query = req.query as Record<string, unknown> | undefined;
+    wsHub.registerConnection(socket, payload.sub, payload.role, query?.callModes === "voice");
   });
 
   // --- Optional built PWA static serving (same-origin deployment!) ---

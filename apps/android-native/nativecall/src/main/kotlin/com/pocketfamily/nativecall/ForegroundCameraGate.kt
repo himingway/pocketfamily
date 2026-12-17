@@ -76,6 +76,20 @@ class ForegroundCameraGate : AutoCloseable {
         return true
     }
 
+    /** Retire failed hardware but preserve the same explicit consent for a bounded foreground retry. */
+    fun retry(requested: Ticket?): Boolean {
+        if (!current(requested) || !permitted || opening) return false
+        val previous = capture ?: return false
+        capture = null
+        stopping = true
+        try {
+            previous.close()
+        } finally {
+            stopping = false
+        }
+        return current(requested) && permitted
+    }
+
     fun failed(requested: Ticket?) {
         if (current(requested)) stop()
     }

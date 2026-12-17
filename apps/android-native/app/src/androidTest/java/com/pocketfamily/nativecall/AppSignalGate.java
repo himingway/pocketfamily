@@ -19,6 +19,7 @@ final class AppSignalGate implements AutoCloseable {
     private final ExecutorService workers = Executors.newCachedThreadPool();
     private final Set<Socket> sockets = new HashSet<>();
     private boolean paused;
+    private boolean holdReplies;
 
     AppSignalGate() throws IOException {
         listener.bind(new InetSocketAddress("127.0.0.1", 0));
@@ -31,9 +32,17 @@ final class AppSignalGate implements AutoCloseable {
         paused = true;
         sockets.forEach(AppSignalGate::closeSocket);
         sockets.clear();
+        notifyAll();
     }
 
     synchronized void resume() { paused = false; }
+
+    synchronized void holdReplies() { holdReplies = true; }
+
+    synchronized void releaseReplies() {
+        holdReplies = false;
+        notifyAll();
+    }
 
     private void accept() {
         while (!listener.isClosed()) {
@@ -52,18 +61,31 @@ final class AppSignalGate implements AutoCloseable {
                     sockets.add(peer);
                 }
                 peer.connect(new InetSocketAddress("127.0.0.1", 18443), 2000);
-                workers.execute(() -> relay(local, peer));
-                workers.execute(() -> relay(peer, local));
+                workers.execute(() -> relay(local, peer, false));
+                workers.execute(() -> relay(peer, local, true));
             } catch (IOException | java.util.concurrent.RejectedExecutionException ignored) {
                 release(local, peer);
             }
         }
     }
 
-    private void relay(Socket from, Socket to) {
-        try { from.getInputStream().transferTo(to.getOutputStream()); }
-        catch (IOException ignored) { /* Expected when the gate or either peer closes. */ }
+    private void relay(Socket from, Socket to, boolean reply) {
+        try {
+            var input = from.getInputStream();
+            var output = to.getOutputStream();
+            var buffer = new byte[8192];
+            for (int n; (n = input.read(buffer)) >= 0;) {
+                if (reply && !awaitReply(from)) return;
+                output.write(buffer, 0, n);
+            }
+        } catch (IOException ignored) { /* Expected when the gate or either peer closes. */ }
+        catch (InterruptedException stop) { Thread.currentThread().interrupt(); }
         finally { release(from, to); }
+    }
+
+    private synchronized boolean awaitReply(Socket socket) throws InterruptedException {
+        while (holdReplies && !paused && sockets.contains(socket)) wait();
+        return sockets.contains(socket);
     }
 
     private synchronized void release(Socket a, Socket b) {
@@ -71,6 +93,7 @@ final class AppSignalGate implements AutoCloseable {
         sockets.remove(b);
         closeSocket(a);
         closeSocket(b);
+        notifyAll();
     }
 
     private static void closeSocket(Socket socket) {

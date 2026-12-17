@@ -25,6 +25,20 @@ public final class SignalingSocketTest {
         assertFalse("Microphone toggles never change either phone camera", mute.has("videoEnabled"));
     }
 
+    @Test public void exactDialAttemptCanBeCancelledBeforeAnyCallIdExists() throws Exception {
+        String id = new OutboundCallAttempt().getId();
+        var invite = SignalingSocket.encode(SignalingSocket.Command.INITIATE_VOICE, null, false, id);
+        assertEquals(id, invite.getString("attemptId"));
+        var cancel = SignalingSocket.encode(SignalingSocket.Command.CANCEL_ATTEMPT, null, false, id);
+        assertEquals("call:cancel_attempt", cancel.getString("type"));
+        assertEquals(id, cancel.getString("attemptId"));
+        assertFalse(cancel.has("callId"));
+        assertThrows(IllegalArgumentException.class,
+                () -> SignalingSocket.encode(SignalingSocket.Command.CANCEL_ATTEMPT, "other", false, id));
+        assertThrows(IllegalArgumentException.class,
+                () -> SignalingSocket.encode(SignalingSocket.Command.INITIATE_VOICE, null, false, "../invalid"));
+    }
+
     @Test public void refusesStaleOrUnboundedCommandIdentifiers() {
         assertThrows(IllegalArgumentException.class,
                 () -> SignalingSocket.encode(SignalingSocket.Command.HANGUP, null, false));

@@ -37,8 +37,9 @@ import type {
 import { defineStore } from "pinia";
 import { computed, ref, shallowRef } from "vue";
 import { ApiClient } from "../services/api";
+import { LocalCallIntents } from "../services/local-call-intent";
 import { isPhoneCameraNotConfigured, PhoneCameraPublisher, type PhoneCameraPublisherEvents } from "../services/phone-camera";
-import { detectPushSupport, subscribeBrowserPush, type PushSupportInfo } from "../services/push";
+import { detectPushSupport, readExistingBrowserPush, subscribeBrowserPush, type PushSupportInfo } from "../services/push";
 import { WeakNetworkController, type NetworkAdaptationLevel } from "../services/weak-network";
 import { SignalingWsClient } from "../services/ws-client";
 
@@ -90,6 +91,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
   const cameraEnabled = ref(false);
   const phoneCameraLease = shallowRef<symbol | null>(null);
   const phoneCameraBusy = computed(() => phoneCameraLease.value !== null);
+  const viewingPeerPhoneCamera = ref(false);
   let legacyCameraOpenings = 0;
   const cameraFacing = ref<CameraFacingMode>("user");
   const switchingCamera = ref(false);
@@ -150,6 +152,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
   const pushServerEnabled = ref(false);
   const pushSubscribed = ref(false);
   const pushBusy = ref(false);
+  let pushVapidPublicKey: string | null = null;
 
   // --- Non-reactive Controllers & Handles ---
   let initialized = false;
@@ -164,12 +167,18 @@ export const useAppStore = defineStore("pocketfamily", () => {
   const cameraIntent = ref<{ callId: string; enabled: boolean } | null>(null);
   let muteOperation = 0;
   const locallyEndedCallId = ref<string | null>(null);
-  let retryHangupOnPresence = false;
+  const mediaConsentCallId = ref<string | null>(null);
+  const localCallIntents = new LocalCallIntents();
+  let pendingDialConsent: { attemptId: string | null; expiresAt: number; showPocket: boolean } | null = null;
+  let localPocketPreferenceCallId: string | null = null;
+  let signalRevision = 0;
+  let syncLocalIntentsOnPresence = false;
   let activeCallPublishHasVideo = false;
   let activeCallPeerHasVideo = false;
   let pausedByWeakNetwork = false;
   const externalPausedByWeakNetwork = ref(false);
   let lastAudioError: string | null = null;
+  const microphoneCaptureFailed = ref(false);
 
   let publishSession: MediaSession | null = null;
   let peerSession: MediaSession | null = null;
@@ -270,7 +279,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
     onMessage: (msg) => handleServerMessage(msg),
     onConnectionChange: (connected) => {
       wsConnected.value = connected;
-      retryHangupOnPresence = connected;
+      syncLocalIntentsOnPresence = connected;
       pushLog(
         "system",
         connected ? "info" : "warn",
@@ -299,6 +308,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
       void iosAudioMonitor.sampleOnce();
     },
     onForegroundRecover: (trigger) => {
+      if (!hasActiveMediaConsent.value) return;
       void (async () => {
         await audioRecovery.runForegroundRecovery(trigger);
         if (isInActiveCall.value) {
@@ -317,13 +327,13 @@ export const useAppStore = defineStore("pocketfamily", () => {
       inspect: () => ({
         isForeground: !backgroundAudio.isBackgrounded,
         audioPlaybackPaused: audioSession.needsPlaybackRecovery,
-        localAudioTrackEnded: !audioTrackManager.intentionallyDetached && audioTrackManager.hasEndedTrack(),
+        localAudioTrackEnded: !microphoneIntentionallyIdle() && audioTrackManager.hasEndedTrack(),
         localAudioTrackSystemMuted: audioTrackManager.isSystemMuted,
         publishPcState: publishSession?.publisher?.peerConnection?.connectionState ?? null,
         publishIceState: publishSession?.publisher?.peerConnection?.iceConnectionState ?? null,
         publishLifecycleState: streamStates.value.publish,
         publishIntentionallyIdle:
-          audioTrackManager.intentionallyDetached && !deviceManager.currentStream?.getTracks().length,
+          microphoneIntentionallyIdle() && !deviceManager.currentStream?.getTracks().length,
         peerPcState: peerSession?.reader?.peerConnection?.connectionState ?? null,
         peerIceState: peerSession?.reader?.peerConnection?.iceConnectionState ?? null,
         peerLifecycleState: streamStates.value.peer,
@@ -338,7 +348,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
       resumeAudioElement: async () => audioSession.resumePlayback(),
       reacquireMicrophoneAndAttach: async () => {
         const myGen = callGeneration;
-        if (!isInActiveCall.value || backgroundAudio.isBackgrounded || audioTrackManager.intentionallyDetached) {
+        if (!hasActiveMediaConsent.value || backgroundAudio.isBackgrounded || microphoneIntentionallyIdle()) {
           return false;
         }
         try {
@@ -382,15 +392,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
       },
       reconnectSignalingAndSync: async () => {
         wsClient.ensureConnected();
-        if (!isPaired.value) return;
-        try {
-          const snap = await api.getPresence();
-          presence.value = snap;
-          syncCallClock();
-          await reconcileMediaSessions();
-        } catch (err) {
-          pushLog("system", "warn", `Foreground presence sync failed: ${String(err)}`);
-        }
+        await refreshPresence("Foreground");
       },
       recoverVideoIndependently: async () => {
         if (backgroundAudio.isBackgrounded || !isInActiveCall.value) return;
@@ -450,7 +452,10 @@ export const useAppStore = defineStore("pocketfamily", () => {
   const peerOnline = computed(() =>
     myRole.value === "dad" ? presence.value.homeOnline : presence.value.dadOnline,
   );
+  const peerVoiceOnly = computed(() => peerRole.value === "dad"
+    ? presence.value.dadVoiceOnly === true : presence.value.homeVoiceOnly === true);
   const activeCall = computed<CallSessionSnapshot | null>(() => {
+    if (!isPaired.value || sessionReplacedReason.value) return null;
     const call = presence.value.activeCall;
     return call?.id === locallyEndedCallId.value ? null : call;
   });
@@ -481,6 +486,9 @@ export const useAppStore = defineStore("pocketfamily", () => {
       ),
   );
 
+  const hasActiveMediaConsent = computed(() => isInActiveCall.value &&
+    mediaConsentCallId.value === activeCall.value?.id);
+
   const autoplayBlocked = computed(
     () => activeCall.value ? audioSessionState.value.autoplayBlocked : pocket4AudioState.value.autoplayBlocked,
   );
@@ -497,6 +505,25 @@ export const useAppStore = defineStore("pocketfamily", () => {
     return s.pocket4 === "reconnecting";
   });
 
+  const voiceSendFailed = computed(() => hasActiveMediaConsent.value && !audioMuted.value &&
+    (microphoneCaptureFailed.value || ["failed", "degraded"].includes(streamStates.value.publish)));
+  const voiceReceiveFailed = computed(() => hasActiveMediaConsent.value &&
+    activeCall.value && !serverAudioMuted(activeCall.value, peerRole.value) &&
+    ["failed", "degraded"].includes(streamStates.value.peer));
+  const voiceConnectionLabel = computed(() => {
+    if (voiceSendFailed.value) return "语音通道未完全接通";
+    if (activeCall.value && serverAudioMuted(activeCall.value, peerRole.value)) return "对方已静音";
+    if (voiceReceiveFailed.value) return "语音通道未完全接通";
+    if (streamStates.value.publish === "reconnecting" || streamStates.value.peer === "reconnecting") {
+      return "正在恢复语音连接…";
+    }
+    if (streamStates.value.peer === "connected" && peerStream.value?.getAudioTracks().length &&
+        (audioMuted.value || streamStates.value.publish === "connected")) {
+      return audioMuted.value ? "语音通道已连接 · 你已静音" : "语音通道已连接";
+    }
+    return "正在连接语音…";
+  });
+
   const peerVideoExpected = computed(() => {
     const call = activeCall.value;
     if (!call) return false;
@@ -504,7 +531,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
   });
 
   const myVideoExpectedFromCall = computed(() => {
-    if (phoneCameraBusy.value) return false;
+    if (phoneCameraBusy.value || peerVoiceOnly.value) return false;
     const call = activeCall.value;
     if (!call) return false;
     const intent = cameraIntent.value;
@@ -512,13 +539,17 @@ export const useAppStore = defineStore("pocketfamily", () => {
     return serverCameraEnabled(call);
   });
 
+  function serverAudioMuted(call: CallSessionSnapshot, role = myRole.value): boolean {
+    return role === "dad" ? call.media.dadAudioMuted : call.media.homeAudioMuted;
+  }
+
   function serverCameraEnabled(call: CallSessionSnapshot): boolean {
     return myRole.value === "dad" ? call.media.dadVideoEnabled : call.media.homeVideoEnabled;
   }
 
   const shouldWatchPocket4 = computed(() => {
     if (
-      !isPaired.value ||
+      !isPaired.value || sessionReplacedReason.value ||
       !presence.value.pocket4Online ||
       externalPausedByWeakNetwork.value ||
       backgroundVideoPaused.value
@@ -612,10 +643,10 @@ export const useAppStore = defineStore("pocketfamily", () => {
     const callId = activeCall.value?.id;
     const role = protocol === "whip" ? myRole.value : peerRole.value;
     const identity = api.currentAuth?.device.id;
-    if (!isInActiveCall.value || !callId || !role || !identity) return null;
+    if (!hasActiveMediaConsent.value || !callId || !role || !identity) return null;
     const endpoint = new URL("/api/rtc/" + protocol + "/camera/" + role, window.location.origin);
     const ownDevice = () => api.currentAuth?.device.id === identity;
-    const current = () => isInActiveCall.value && activeCall.value?.id === callId && ownDevice() &&
+    const current = () => hasActiveMediaConsent.value && activeCall.value?.id === callId && ownDevice() &&
       (protocol === "whip" ? myRole.value : peerRole.value) === role &&
       document.visibilityState !== "hidden" && networkAdaptationLevel.value === "normal";
     const ownedSessions = new Set<string>();
@@ -659,6 +690,11 @@ export const useAppStore = defineStore("pocketfamily", () => {
       return res;
     };
     return { endpoint: endpoint.href, cameraFetch, current };
+  }
+
+  function setViewingPeerPhoneCamera(viewing: boolean): void {
+    viewingPeerPhoneCamera.value = viewing;
+    if (viewing) evaluateWeakNetwork();
   }
 
   function createPeerPhoneCameraReader(
@@ -706,7 +742,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
     backgroundAudio.start();
 
     networkObserver.subscribe((evt) => {
-      if (evt.kind === "online" && isPaired.value) {
+      if ((evt.kind === "online" || evt.kind === "interface_changed") && isPaired.value) {
         wsClient.ensureConnected();
       }
     });
@@ -721,12 +757,15 @@ export const useAppStore = defineStore("pocketfamily", () => {
     });
 
     if (typeof document !== "undefined") {
+      window.addEventListener("pageshow", () => {
+        if (isPaired.value && document.visibilityState === "visible") wsClient.ensureConnected();
+      });
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible") {
-          if (isPaired.value && !isInActiveCall.value) {
+          if (isPaired.value) {
             wsClient.ensureConnected();
           }
-          if (isInActiveCall.value || pocket4Fullscreen.value) {
+          if (hasActiveMediaConsent.value || pocket4Fullscreen.value) {
             void acquireWakeLock();
           }
         }
@@ -765,18 +804,10 @@ export const useAppStore = defineStore("pocketfamily", () => {
       pushLog("system", "info", `Found persisted call breadcrumb (${breadcrumb.callId}); syncing with server`);
     }
 
-    try {
-      const [snap, history] = await Promise.all([api.getPresence(), api.getCallHistory()]);
-      presence.value = snap;
-      callHistory.value = history;
-      if (!snap.activeCall && breadcrumb) {
-        backgroundAudio.resetToIdle();
-      }
-    } catch (err) {
-      pushLog("system", "warn", `Initial sync failed: ${String(err)}`);
-    }
-
+    // History or a slow REST request must never block delivery of incoming calls.
     wsClient.connect();
+    void refreshPresence("Initial");
+    void refreshCallHistory();
     void refreshPushStatus();
 
     if (typeof window !== "undefined") {
@@ -790,14 +821,14 @@ export const useAppStore = defineStore("pocketfamily", () => {
   }
 
   async function logout(): Promise<void> {
-    callGeneration += 1;
     wsClient.disconnect();
-    audioRecovery.cancelAll();
-    backgroundAudio.markTerminated();
-    await stopAllMedia();
-    await api.logout();
+    discardCallConsent();
     device.value = null;
     currentDeviceId.value = null;
+    pushSubscribed.value = false;
+    pushServerEnabled.value = false;
+    pushVapidPublicKey = null;
+    await Promise.all([stopAllMedia(), api.logout()]);
     devices.value = [];
     callHistory.value = [];
     settingsOpen.value = false;
@@ -813,14 +844,17 @@ export const useAppStore = defineStore("pocketfamily", () => {
   }
 
   async function handleAuthLost(): Promise<void> {
-    callGeneration += 1;
+    const shouldNotify = Boolean(device.value);
     wsClient.disconnect();
-    audioRecovery.cancelAll();
-    backgroundAudio.markTerminated();
-    await stopAllMedia();
+    discardCallConsent();
+    presence.value = { ...presence.value, activeCall: null, dadOnline: false, homeOnline: false };
     device.value = null;
     currentDeviceId.value = null;
-    showToast("设备授权已失效，请重新输入邀请码配对", 5000);
+    pushSubscribed.value = false;
+    pushServerEnabled.value = false;
+    pushVapidPublicKey = null;
+    await stopAllMedia();
+    if (shouldNotify) showToast("设备授权已失效，请重新输入邀请码配对", 5000);
   }
 
   // --- Signaling Actions (User Gesture Entry Points) ---
@@ -830,58 +864,90 @@ export const useAppStore = defineStore("pocketfamily", () => {
       showToast("正在连接服务器，请稍候再试");
       return;
     }
-    // Activate iOS AudioSession + singleton HTMLAudioElement inside user tap gesture
+    if (activeCall.value || pendingDialConsent && pendingDialConsent.expiresAt > Date.now()) return;
+    const compatibleMode = peerVoiceOnly.value ? "voice" : mode;
+    const attemptId = presence.value.capabilities?.callAttemptId
+      ? globalThis.crypto?.randomUUID?.() ?? null : null;
+    pendingDialConsent = { attemptId, expiresAt: Date.now() + 15_000, showPocket: mode === "external" };
+    // Activate iOS AudioSession + singleton HTMLAudioElement inside user tap gesture.
     audioSession.activateForCall();
-    const ok = wsClient.send({ type: "call:initiate", mode });
-    if (!ok) {
+    if (!wsClient.send({ type: "call:initiate", mode: compatibleMode, ...(attemptId ? { attemptId } : {}) })) {
+      pendingDialConsent = null;
+      audioSession.deactivateCallSession();
       showToast("信令通道暂未就绪");
     }
   }
 
   function acceptCall(): void {
     const call = activeCall.value;
-    if (!call) return;
-    // Activate iOS AudioSession + singleton HTMLAudioElement inside user tap gesture
+    if (!call || !isIncomingRinging.value) return;
     audioSession.activateForCall();
-    wsClient.send({ type: "call:accept", callId: call.id });
+    mediaConsentCallId.value = call.id;
+    if (!wsClient.send({ type: "call:accept", callId: call.id })) {
+      mediaConsentCallId.value = null;
+      audioSession.deactivateCallSession();
+      wsClient.ensureConnected();
+      showToast("信令暂未连接，请恢复网络后接听");
+      return;
+    }
     void unlockAudioPlayback();
   }
 
-  function rejectCall(): void {
+  function resumeCallMedia(): void {
     const call = activeCall.value;
-    if (!call) return;
-    wsClient.send({ type: "call:reject", callId: call.id });
+    if (!call || !isInActiveCall.value || hasActiveMediaConsent.value) return;
+    // A new page may recover a server call but never inherits the old page's capture permission.
+    // The resume button opts into audio only; camera must be opened again separately.
+    cameraIntent.value = { callId: call.id, enabled: false };
+    if (serverCameraEnabled(call)) {
+      wsClient.send({ type: "call:media_state", callId: call.id, videoEnabled: false });
+    }
+    audioSession.activateForCall();
+    mediaConsentCallId.value = call.id;
+    syncCallClock();
+    void unlockAudioPlayback();
+    void reconcileMediaSessions();
+  }
+
+  function discardCallConsent(): void {
+    callGeneration += 1;
+    pendingDialConsent = null;
+    localPocketPreferenceCallId = null;
+    mediaConsentCallId.value = null;
+    cameraIntent.value = null;
+    audioRecovery.cancelAll();
+    backgroundAudio.markTerminated();
+    cancelCameraSwitch();
+    audioTrackManager.stop();
+    deviceManager.release();
+    audioSession.deactivateCallSession();
+    syncCallClock();
+  }
+
+  function rejectCall(): void {
+    if (isIncomingRinging.value) hangupCall();
   }
 
   function cancelCall(): void {
-    const call = activeCall.value;
-    if (!call) return;
-    audioSession.deactivateCallSession();
-    wsClient.send({ type: "call:cancel", callId: call.id });
+    if (isOutgoingRinging.value) hangupCall();
   }
 
   function hangupCall(): void {
     const call = activeCall.value;
     if (!call) return;
-    callGeneration += 1;
-    audioRecovery.cancelAll();
-    backgroundAudio.markTerminated();
-    // Do not wait for signaling acknowledgment to end the local call or release devices.
+    // Works in both ringing and active phases, including accept/cancel races.
+    // If offline, replay only this paired device's exact call after reconnect/reload.
+    localCallIntents.record(currentDeviceId.value, call.id, { ended: true });
     locallyEndedCallId.value = call.id;
-    cancelCameraSwitch();
-    retryHangupOnPresence = false;
-    audioTrackManager.stop();
-    deviceManager.release();
-    audioSession.deactivateCallSession();
-    syncCallClock();
+    discardCallConsent();
+    void stopCallMediaOnly();
+    if (!wsClient.send({ type: "call:hangup", callId: call.id })) wsClient.ensureConnected();
     void reconcileMediaSessions();
-    // The signaling client reconnects independently; presence:sync will retry this call ID.
-    wsClient.send({ type: "call:hangup", callId: call.id });
   }
 
   function switchCallMode(mode: CallMode): void {
     const call = activeCall.value;
-    if (!call || call.mode === mode) return;
+    if (!call || !hasActiveMediaConsent.value || call.mode === mode || peerVoiceOnly.value) return;
     wsClient.send({ type: "call:switch_mode", callId: call.id, mode });
   }
 
@@ -890,9 +956,14 @@ export const useAppStore = defineStore("pocketfamily", () => {
     attachLocalPreview();
   }
 
+  function microphoneIntentionallyIdle(): boolean {
+    return audioTrackManager.intentionallyDetached ||
+      (audioMuted.value && !audioTrackManager.currentTrack);
+  }
+
   async function toggleMute(): Promise<void> {
     const call = activeCall.value;
-    if (!call || !isInActiveCall.value) return;
+    if (!call || !hasActiveMediaConsent.value) return;
 
     const gen = callGeneration;
     const operation = ++muteOperation;
@@ -900,6 +971,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
     const isCurrent = () => operation === muteOperation && gen === callGeneration &&
       activeCall.value?.id === call.id && isInActiveCall.value;
     audioMuted.value = muted;
+    if (muted) localCallIntents.record(currentDeviceId.value, call.id, { muted: true });
     let attachRequested = false;
     let attachedTo: MediaSession | null = null;
     try {
@@ -939,6 +1011,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
         void session.rebuild("unmute with no published audio sender");
       }
     }
+    localCallIntents.record(currentDeviceId.value, call.id, { muted: audioMuted.value });
     wsClient.send({
       type: "call:media_state",
       callId: call.id,
@@ -958,9 +1031,9 @@ export const useAppStore = defineStore("pocketfamily", () => {
   }
 
   async function toggleCamera(): Promise<void> {
-    if (phoneCameraBusy.value) return;
+    if (phoneCameraBusy.value || peerVoiceOnly.value) return;
     const call = activeCall.value;
-    if (!call || !isInActiveCall.value) return;
+    if (!call || !hasActiveMediaConsent.value) return;
 
     const wantVideo = !cameraEnabled.value;
     cameraIntent.value = { callId: call.id, enabled: wantVideo };
@@ -1020,7 +1093,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
 
   async function flipCamera(): Promise<void> {
     const session = publishSession;
-    if (!cameraEnabled.value || switchingCamera.value || !session || !isInActiveCall.value) return;
+    if (!cameraEnabled.value || switchingCamera.value || !session || !hasActiveMediaConsent.value) return;
     const gen = callGeneration;
     const operation = ++cameraSwitchOperation;
     const current = () => gen === callGeneration && operation === cameraSwitchOperation &&
@@ -1070,7 +1143,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
   }
 
   function toggleCallPocket4(): void {
-    if (!isInActiveCall.value) return;
+    if (!hasActiveMediaConsent.value) return;
     localPocket4InCall.value = !localPocket4InCall.value;
     if (localPocket4InCall.value) {
       externalPausedByWeakNetwork.value = false;
@@ -1108,6 +1181,18 @@ export const useAppStore = defineStore("pocketfamily", () => {
     void iosAudioMonitor.sampleOnce();
   }
 
+  function retryVoiceLeg(target: "publish" | "peer"): void {
+    if (!hasActiveMediaConsent.value) return;
+    if (target === "publish") {
+      if (audioMuted.value || !voiceSendFailed.value) return;
+      microphoneCaptureFailed.value = false;
+      if (publishSession) void publishSession.rebuild("manual voice uplink retry");
+      else void reconcileMediaSessions();
+    } else if (voiceReceiveFailed.value && peerSession) {
+      void peerSession.rebuild("manual voice downlink retry");
+    }
+  }
+
   function manualRebuildAll(): void {
     circuitBreakerNotice.value = null;
     if (publishSession) void publishSession.rebuild("manual rebuild");
@@ -1116,51 +1201,82 @@ export const useAppStore = defineStore("pocketfamily", () => {
     showToast("正在重新连接音视频通道...");
   }
 
+  async function refreshPresence(context: string): Promise<void> {
+    const deviceId = currentDeviceId.value;
+    const revision = signalRevision;
+    if (!deviceId) return;
+    try {
+      const snapshot = await api.getPresence();
+      if (deviceId !== currentDeviceId.value || revision !== signalRevision || sessionReplacedReason.value) return;
+      applyServerPresence(snapshot);
+    } catch (err) {
+      pushLog("system", "warn", `${context} presence sync failed: ${String(err)}`);
+    }
+  }
+
+  function applyServerPresence(snapshot: PresenceSnapshot): void {
+    const previous = presence.value.activeCall;
+    const call = snapshot.activeCall;
+    if (call && localCallIntents.get(currentDeviceId.value, call.id)?.ended) {
+      locallyEndedCallId.value = call.id;
+    }
+    if (mediaConsentCallId.value && mediaConsentCallId.value !== call?.id) {
+      discardCallConsent();
+      void stopCallMediaOnly();
+    }
+    const pending = pendingDialConsent;
+    if (pending && pending.expiresAt < Date.now()) pendingDialConsent = null;
+    else if (pending && call && call.callerRole === myRole.value && call.id !== locallyEndedCallId.value &&
+        (!pending.attemptId || call.attemptId === pending.attemptId)) {
+      mediaConsentCallId.value = call.id;
+      if (pending.showPocket) localPocketPreferenceCallId = call.id;
+      pendingDialConsent = null;
+    }
+    presence.value = snapshot;
+    if (call && previous?.id === call.id && serverAudioMuted(previous, peerRole.value) &&
+        !serverAudioMuted(call, peerRole.value) && voiceReceiveFailed.value) {
+      // A muted peer may not have had a media publisher after their own cold restart.
+      // Their explicit unmute is a fresh availability signal, not a reason to rebuild our mic leg.
+      retryVoiceLeg("peer");
+    }
+    syncCallClock();
+    void reconcileMediaSessions();
+  }
+
   // --- Server WS Event Handler ---
   function handleServerMessage(msg: ServerWsMessage): void {
     switch (msg.type) {
-      case "presence:sync":
-        presence.value = msg.presence;
-        if (retryHangupOnPresence) {
-          retryHangupOnPresence = false;
-          const call = activeCall.value;
+      case "presence:sync": {
+        signalRevision += 1;
+        applyServerPresence(msg.presence);
+        if (!syncLocalIntentsOnPresence) break;
+        syncLocalIntentsOnPresence = false;
+        const call = msg.presence.activeCall;
+        if (!call) break;
+        if (call.id === locallyEndedCallId.value) {
+          wsClient.send({ type: "call:hangup", callId: call.id });
+        } else if (hasActiveMediaConsent.value) {
           const intent = cameraIntent.value;
-          if (call && isInActiveCall.value && intent?.callId === call.id &&
-              (!intent.enabled || activeCallPublishHasVideo) &&
+          if (intent?.callId === call.id && (!intent.enabled || activeCallPublishHasVideo) &&
               serverCameraEnabled(call) !== intent.enabled) {
             wsClient.send({ type: "call:media_state", callId: call.id, videoEnabled: intent.enabled });
           }
-          const callId = locallyEndedCallId.value;
-          if (callId && msg.presence.activeCall?.id === callId) {
-            wsClient.send({ type: "call:hangup", callId });
+          if (activeCallMediaId === call.id && serverAudioMuted(call) !== audioMuted.value) {
+            wsClient.send({ type: "call:media_state", callId: call.id, audioMuted: audioMuted.value });
           }
         }
-        syncCallClock();
-        void reconcileMediaSessions();
         break;
+      }
       case "call:state":
-        presence.value = {
-          ...presence.value,
-          activeCall: msg.call,
-        };
-        syncCallClock();
-        void reconcileMediaSessions();
+        signalRevision += 1;
+        applyServerPresence({ ...presence.value, activeCall: msg.call });
         break;
       case "call:ended":
         if (presence.value.activeCall && presence.value.activeCall.id !== msg.call.id) break;
-        cameraIntent.value = null;
-        callGeneration += 1;
-        presence.value = {
-          ...presence.value,
-          activeCall: null,
-        };
-        audioRecovery.cancelAll();
-        backgroundAudio.markTerminated();
-        if (activeCallMediaId === null) {
-          // Outgoing call rejected/timed out before media started -> restore audioSession="auto"
-          audioSession.deactivateCallSession();
-        }
-        syncCallClock();
+        signalRevision += 1;
+        presence.value = { ...presence.value, activeCall: null };
+        discardCallConsent();
+        void stopCallMediaOnly();
         void reconcileMediaSessions();
         void refreshCallHistory();
         if (msg.call.endReason === "rejected") {
@@ -1180,14 +1296,19 @@ export const useAppStore = defineStore("pocketfamily", () => {
           break;
         }
         sessionReplacedReason.value = "同一角色已在其他设备上线，当前页面已暂停通话";
-        audioRecovery.cancelAll();
-        backgroundAudio.markTerminated();
+        presence.value = { ...presence.value, activeCall: null };
+        discardCallConsent();
         void stopAllMedia();
         break;
       case "error":
+        if (pendingDialConsent) {
+          pendingDialConsent = null;
+          if (!hasActiveMediaConsent.value) audioSession.deactivateCallSession();
+        }
         showToast(msg.message);
         pushLog("system", "warn", `Server error [${msg.code}]: ${msg.message}`);
         break;
+      case "call:attempt_cancelled":
       case "pong":
         break;
     }
@@ -1195,7 +1316,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
 
   function syncCallClock(): void {
     const call = activeCall.value;
-    if (call && call.answeredAt && isInActiveCall.value) {
+    if (call && call.answeredAt && hasActiveMediaConsent.value) {
       const update = () => {
         if (activeCall.value?.answeredAt) {
           callDurationSec.value = Math.max(
@@ -1230,13 +1351,13 @@ export const useAppStore = defineStore("pocketfamily", () => {
     const role = myRole.value;
     const other = peerRole.value;
 
-    if (!role || !other) {
+    if (!role || !other || sessionReplacedReason.value) {
       await stopAllMedia();
       return;
     }
 
     // 1. Reconcile Call Sessions (publish + peer)
-    if (call && isInActiveCall.value) {
+    if (call && hasActiveMediaConsent.value) {
       const wantMyVideo = myVideoExpectedFromCall.value;
       const wantPeerVideo = peerVideoExpected.value;
       const isNewCall = activeCallMediaId !== call.id;
@@ -1246,18 +1367,26 @@ export const useAppStore = defineStore("pocketfamily", () => {
         const myGen = callGeneration;
         activeCallMediaId = call.id;
         activeCallMode = call.mode;
-        audioMuted.value = false;
+        audioMuted.value = serverAudioMuted(call) ||
+          localCallIntents.get(currentDeviceId.value, call.id)?.muted === true;
+        if (audioMuted.value) await audioTrackManager.setUserMuted(true);
+        if (myGen !== callGeneration || !hasActiveMediaConsent.value) return;
+        if (audioMuted.value !== serverAudioMuted(call)) {
+          wsClient.send({ type: "call:media_state", callId: call.id, audioMuted: audioMuted.value });
+        }
         cameraEnabled.value = wantMyVideo;
         // Local-only Pocket 4 view in call: auto-enabled ONLY for Home on an "external" call;
         // Dad stays audio-only by default (saves cellular data), and either peer can toggle locally!
         localPocket4InCall.value =
-          call.mode === "external" && (role === "home" || pocket4UserWatchEnabled.value);
+          localPocketPreferenceCallId === call.id ||
+          (call.mode === "external" && (role === "home" || pocket4UserWatchEnabled.value));
         pocket4AudioMuted.value = true;
         pausedByWeakNetwork = false;
         externalPausedByWeakNetwork.value = false;
         backgroundVideoPaused.value =
           typeof document !== "undefined" && document.visibilityState === "hidden";
         lastAudioError = null;
+        microphoneCaptureFailed.value = false;
         weakNetwork.reset();
         networkAdaptationLevel.value = "normal";
         weakNetworkNotice.value = null;
@@ -1289,14 +1418,14 @@ export const useAppStore = defineStore("pocketfamily", () => {
           weakNetworkSuppressUntil = Date.now() + 8_000;
         }
 
-        if (!publishSession && !audioTrackManager.intentionallyDetached) {
+        if (!publishSession && !microphoneCaptureFailed.value && (!microphoneIntentionallyIdle() || wantMyVideo)) {
           await startOrUpgradePublishSession(wantMyVideo, myGen);
         }
         if (myGen !== callGeneration || !isInActiveCall.value) return;
 
         // Reconcile each peer's phone camera strictly from per-role media flags:
         // opening one phone's camera or viewing Pocket 4 NEVER forces the other phone's camera on.
-        if (wantMyVideo && !activeCallPublishHasVideo) {
+        if (wantMyVideo && !activeCallPublishHasVideo && !microphoneCaptureFailed.value) {
           cameraEnabled.value = true;
           await startOrUpgradePublishSession(true, myGen);
         } else if (!wantMyVideo && activeCallPublishHasVideo) {
@@ -1362,12 +1491,14 @@ export const useAppStore = defineStore("pocketfamily", () => {
     const previous = publishSession;
 
     // The audio owner is the sole source of the microphone, even on mode changes.
-    if (!audioTrackManager.intentionallyDetached) {
+    if (!microphoneIntentionallyIdle()) {
       try {
         await audioTrackManager.acquire();
+        if (expectedGen === callGeneration) microphoneCaptureFailed.value = false;
       } catch (err) {
-        if (expectedGen !== callGeneration || !isInActiveCall.value) return;
-        if (!audioTrackManager.intentionallyDetached) {
+        if (expectedGen !== callGeneration || !hasActiveMediaConsent.value) return;
+        if (!microphoneIntentionallyIdle()) {
+          microphoneCaptureFailed.value = true;
           lastAudioError = `Microphone capture failed: ${String(err)}`;
           pushLog("publish", "error", lastAudioError);
           showToast("无法访问麦克风，请检查浏览器权限");
@@ -1431,7 +1562,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
     const session = new MediaSession({
       streamKey: "publish",
       direction: "publish",
-      allowEmptyStream: () => audioTrackManager.intentionallyDetached,
+      allowEmptyStream: () => microphoneIntentionallyIdle(),
       endpointUrl: `/api/rtc/whip/call/${role}`,
       deviceManager,
       preferredVideoCodec: activeCallPublishHasVideo ? "video/h264" : undefined,
@@ -1447,6 +1578,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
       networkObserver,
       fetchImpl: authedRtcFetch,
       onStateChange: (st) => {
+        if (expectedGen !== callGeneration || publishSession !== session) return;
         streamStates.value.publish = st;
         if (st === "connected" && activeCall.value && myRole.value) {
           backgroundAudio.markActive({
@@ -1457,19 +1589,19 @@ export const useAppStore = defineStore("pocketfamily", () => {
         }
       },
       onDiagnostics: (snap, sum) => {
+        if (expectedGen !== callGeneration || publishSession !== session) return;
         snapshots.value.publish = snap;
         summaries.value.publish = sum;
         evaluateWeakNetwork();
       },
       onStreamReacquired: (fresh) => {
+        if (expectedGen !== callGeneration || publishSession !== session) return;
         localStream.value = fresh;
         attachLocalPreview();
       },
       onBackgroundTrackInterrupted: (kind) => {
+        if (expectedGen !== callGeneration || publishSession !== session) return;
         backgroundAudio.recordInterruption("track_ended", `Local ${kind} track ended in background`);
-      },
-      onCircuitBreakerOpen: () => {
-        circuitBreakerNotice.value = "当前网络持续波动，自动重连已暂停，点击重试恢复";
       },
       onLog: (level, msg) => pushLog("publish", level, msg),
     });
@@ -1507,6 +1639,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
       fetchImpl: authedRtcFetch,
       getVideoElement: () => callVideos.peer,
       onStateChange: (st) => {
+        if (expectedGen !== callGeneration || peerSession !== session) return;
         streamStates.value.peer = st;
         if (st === "connected" && activeCall.value && myRole.value) {
           backgroundAudio.markActive({
@@ -1524,12 +1657,10 @@ export const useAppStore = defineStore("pocketfamily", () => {
         attachPeerVideoOnly();
       },
       onDiagnostics: (snap, sum) => {
+        if (expectedGen !== callGeneration || peerSession !== session) return;
         snapshots.value.peer = snap;
         summaries.value.peer = sum;
         evaluateWeakNetwork();
-      },
-      onCircuitBreakerOpen: () => {
-        circuitBreakerNotice.value = "对方通道多次重连未恢复，点击重试重新连接";
       },
       onLog: (level, msg) => pushLog("peer", level, msg),
     });
@@ -1595,17 +1726,11 @@ export const useAppStore = defineStore("pocketfamily", () => {
 
   async function stopCallMediaOnly(): Promise<void> {
     cancelCameraSwitch();
-    if (publishSession) {
-      const s = publishSession;
-      publishSession = null;
-      await s.stop();
-    }
-    if (peerSession) {
-      const s = peerSession;
-      peerSession = null;
-      await s.stop();
-    }
-    // User hangup / call ended: unconditionally stop microphone, release camera, restore audioSession="auto"
+    const oldPublish = publishSession;
+    const oldPeer = peerSession;
+    publishSession = null;
+    peerSession = null;
+    // Release capture immediately; HTTP cleanup must not hold a microphone or camera open.
     audioSession.deactivateCallSession();
     audioTrackManager.stop();
     deviceManager.release();
@@ -1616,12 +1741,15 @@ export const useAppStore = defineStore("pocketfamily", () => {
     peerStream.value = null;
     activeCallPublishHasVideo = false;
     activeCallPeerHasVideo = false;
+    microphoneCaptureFailed.value = false;
+    viewingPeerPhoneCamera.value = false;
     streamStates.value.publish = "idle";
     streamStates.value.peer = "idle";
     snapshots.value.publish = null;
     snapshots.value.peer = null;
     summaries.value.publish = null;
     summaries.value.peer = null;
+    await Promise.all([oldPublish?.stop(), oldPeer?.stop()]);
   }
 
   async function stopAllMedia(): Promise<void> {
@@ -1635,11 +1763,13 @@ export const useAppStore = defineStore("pocketfamily", () => {
 
   // --- Weak Network Adaptation (`Voice > Interactive Video > External HD Video`) ---
   function evaluateWeakNetwork(): void {
-    if (!isInActiveCall.value || backgroundVideoPaused.value) return;
-    // Pure audio call with no local camera and no Pocket 4 active: already minimum bandwidth.
+    if (!hasActiveMediaConsent.value || backgroundVideoPaused.value) return;
     const hasLocalCamera = cameraEnabled.value && activeCallPublishHasVideo;
+    const hasPhoneSidecar = phoneCameraBusy.value || viewingPeerPhoneCamera.value;
     const wantsExternalVideo = localPocket4InCall.value && presence.value.pocket4Online;
-    if (!hasLocalCamera && !wantsExternalVideo && !externalPausedByWeakNetwork.value) return;
+    // A suspended sidecar is not active anymore, but fresh good samples must still clear the limit.
+    if (!hasLocalCamera && !hasPhoneSidecar && !wantsExternalVideo &&
+        !externalPausedByWeakNetwork.value && networkAdaptationLevel.value === "normal") return;
 
     const now = Date.now();
     if (now < weakNetworkSuppressUntil || now - lastWeakNetworkEvalAt < 2_000) return;
@@ -1839,9 +1969,11 @@ export const useAppStore = defineStore("pocketfamily", () => {
 
   // --- Devices, History & Web Push ---
   async function refreshCallHistory(): Promise<void> {
-    if (!isPaired.value) return;
+    const deviceId = currentDeviceId.value;
+    if (!deviceId) return;
     try {
-      callHistory.value = await api.getCallHistory();
+      const history = await api.getCallHistory();
+      if (currentDeviceId.value === deviceId) callHistory.value = history;
     } catch {
       // Ignore
     }
@@ -1866,34 +1998,43 @@ export const useAppStore = defineStore("pocketfamily", () => {
 
   async function refreshPushStatus(): Promise<void> {
     pushSupport.value = detectPushSupport();
-    if (!isPaired.value) return;
+    const deviceId = currentDeviceId.value;
+    if (!deviceId) return;
     try {
       const info = await api.getVapidKey();
-      pushServerEnabled.value = info.enabled && Boolean(info.publicKey);
-      if (pushSupport.value.supported && "serviceWorker" in navigator) {
-        const reg = await navigator.serviceWorker.getRegistration();
-        const existing = await reg?.pushManager.getSubscription();
-        pushSubscribed.value = Boolean(existing);
+      if (currentDeviceId.value !== deviceId) return;
+      pushVapidPublicKey = info.enabled ? info.publicKey : null;
+      pushServerEnabled.value = Boolean(pushVapidPublicKey);
+      if (!pushServerEnabled.value) {
+        pushSubscribed.value = false;
+        return;
       }
+      if (!pushSupport.value.supported || !pushVapidPublicKey) return;
+      const sub = await readExistingBrowserPush(pushVapidPublicKey);
+      if (currentDeviceId.value !== deviceId) return;
+      // The browser endpoint survives a logout but the server device binding does not.
+      if (sub) await api.subscribePush(sub);
+      if (currentDeviceId.value === deviceId) pushSubscribed.value = Boolean(sub);
     } catch {
-      pushServerEnabled.value = false;
+      if (currentDeviceId.value === deviceId) pushSubscribed.value = false;
     }
   }
 
   async function enableWebPush(): Promise<void> {
+    const deviceId = currentDeviceId.value;
+    if (!deviceId || !pushVapidPublicKey || pushBusy.value) return;
     pushBusy.value = true;
     try {
-      const info = await api.getVapidKey();
-      if (!info.enabled || !info.publicKey) {
-        throw new Error("服务端尚未配置 VAPID 推送密钥");
-      }
-      const sub = await subscribeBrowserPush(info.publicKey);
+      // Request permission directly from the user's tap, before any HTTP request.
+      const sub = await subscribeBrowserPush(pushVapidPublicKey);
+      if (currentDeviceId.value !== deviceId) return;
       await api.subscribePush(sub);
+      if (currentDeviceId.value !== deviceId) return;
       pushSubscribed.value = true;
       pushSupport.value = detectPushSupport();
       showToast("已开启来电与开播提醒");
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 4500);
+      if (currentDeviceId.value === deviceId) showToast(err instanceof Error ? err.message : String(err), 4500);
     } finally {
       pushBusy.value = false;
     }
@@ -1985,11 +2126,16 @@ export const useAppStore = defineStore("pocketfamily", () => {
     myRole,
     peerRole,
     peerOnline,
+    peerVoiceOnly,
     activeCall,
     isIncomingRinging,
     isOutgoingRinging,
     isInActiveCall,
+    hasActiveMediaConsent,
     isReconnectingAny,
+    voiceConnectionLabel,
+    voiceSendFailed,
+    voiceReceiveFailed,
     peerVideoExpected,
     shouldWatchPocket4,
 
@@ -2001,6 +2147,7 @@ export const useAppStore = defineStore("pocketfamily", () => {
     showToast,
     initiateCall,
     acceptCall,
+    resumeCallMedia,
     rejectCall,
     cancelCall,
     hangupCall,
@@ -2011,12 +2158,14 @@ export const useAppStore = defineStore("pocketfamily", () => {
     flipCamera,
     togglePocket4Audio,
     createPeerPhoneCameraReader,
+    setViewingPeerPhoneCamera,
     createPhoneCameraPublisher,
     toggleCallPocket4,
     toggleDadPocket4Preview,
     retryPocket4Watch,
     unlockAudioPlayback,
     manualRebuildAll,
+    retryVoiceLeg,
     registerCallVideoElements,
     registerHomePreviewVideo,
     refreshDevices,

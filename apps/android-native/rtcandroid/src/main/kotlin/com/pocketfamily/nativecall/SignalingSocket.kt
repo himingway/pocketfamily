@@ -28,7 +28,7 @@ class SignalingSocket @JvmOverloads constructor(
     enum class State { CONNECTING, ONLINE, OFFLINE, REPLACED, REVOKED, AUTH_UNAVAILABLE, CLOSED }
     enum class Command(@JvmField val wire: String) {
         INITIATE_VOICE("call:initiate"), ACCEPT("call:accept"), REJECT("call:reject"),
-        CANCEL("call:cancel"), HANGUP("call:hangup"), SET_MUTED("call:media_state"),
+        CANCEL("call:cancel"), CANCEL_ATTEMPT("call:cancel_attempt"), HANGUP("call:hangup"), SET_MUTED("call:media_state"),
     }
 
     interface Listener {
@@ -53,7 +53,7 @@ class SignalingSocket @JvmOverloads constructor(
         RtcWire(origin)
         client = builder.followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
             .connectTimeout(10, TimeUnit.SECONDS).pingInterval(20, TimeUnit.SECONDS).build()
-        endpoint = origin.resolve("/ws")
+        endpoint = origin.resolve("/ws?callModes=voice")
     }
 
     fun start() { postIfOpen(::connect) }
@@ -82,14 +82,15 @@ class SignalingSocket @JvmOverloads constructor(
     private fun postIfOpen(work: Runnable): Boolean =
         !closeRequested.get() && post { if (!closeRequested.get()) work.run() }
 
-    fun send(command: Command, callId: String?, muted: Boolean): CompletionStage<Boolean> {
+    @JvmOverloads
+    fun send(command: Command, callId: String?, muted: Boolean, attemptId: String? = null): CompletionStage<Boolean> {
         val result = CompletableFuture<Boolean>()
         val requestedOn = active
         if (closeRequested.get() || !post {
             val socket = active
             if (closeRequested.get() || closed || !ready || socket == null || socket !== requestedOn) result.complete(false)
             else {
-                try { result.complete(socket.send(encode(command, callId, muted).toString())) }
+                try { result.complete(socket.send(encode(command, callId, muted, attemptId).toString())) }
                 catch (_: Exception) { result.complete(false) }
             }
         }) result.complete(false)
@@ -177,7 +178,7 @@ class SignalingSocket @JvmOverloads constructor(
         // Do not admit media or reconcile an end until this socket is authoritative.
         if (!ready) return
         when (type) {
-            "presence:sync", "call:state", "call:ended", "error" ->
+            "presence:sync", "call:state", "call:ended", "call:attempt_cancelled", "error" ->
                 try { listener.message(event) } catch (_: RuntimeException) { /* app callback */ }
         }
     }
@@ -266,13 +267,14 @@ class SignalingSocket @JvmOverloads constructor(
     }
 
     /** A normal close lets OkHttp flush the final command; cancel only when queueing fails. */
-    fun closeWithFinalCommand(command: Command?, callId: String?) {
+    @JvmOverloads
+    fun closeWithFinalCommand(command: Command?, callId: String?, attemptId: String? = null) {
         if (!closeRequested.compareAndSet(false, true)) return
         if (!post {
             val socket = active
             if (!closed && ready && socket != null) {
                 try {
-                    if ((command == null || socket.send(encode(command, callId, false).toString())) &&
+                    if ((command == null || socket.send(encode(command, callId, false, attemptId).toString())) &&
                         socket.close(1000, null)) {
                         active = null // Terminal cleanup must not abort the queued frame.
                     }
@@ -293,14 +295,22 @@ class SignalingSocket @JvmOverloads constructor(
     companion object {
         private val idPattern = Regex("[A-Za-z0-9_-]{1,128}")
 
-        @JvmStatic @Throws(JSONException::class)
-        fun encode(command: Command, callId: String?, muted: Boolean): JSONObject {
+        @JvmStatic @JvmOverloads @Throws(JSONException::class)
+        fun encode(command: Command, callId: String?, muted: Boolean, attemptId: String? = null): JSONObject {
             val data = JSONObject().put("type", command.wire)
+            if (attemptId != null) {
+                require(OutboundCallAttempt.validId(attemptId)) { "Invalid call attempt ID" }
+                data.put("attemptId", attemptId)
+            }
             if (command == Command.INITIATE_VOICE) {
                 require(callId == null) { "New call cannot reuse an ID" }
                 return data.put("mode", "voice")
             }
-            require(callId != null && idPattern.matches(callId)) { "Invalid call ID" }
+            if (command == Command.CANCEL_ATTEMPT) {
+                require(callId == null && attemptId != null) { "Cancellation must identify only the attempt" }
+                return data
+            }
+            require(attemptId == null && callId != null && idPattern.matches(callId)) { "Invalid call ID" }
             data.put("callId", callId)
             if (command == Command.SET_MUTED) data.put("audioMuted", muted)
             return data

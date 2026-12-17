@@ -21,7 +21,20 @@ onMounted(() => {
     <HomeView v-else />
 
     <CallOverlay />
-    <CallScreen v-if="store.isInActiveCall" />
+    <CallScreen v-if="store.hasActiveMediaConsent" />
+    <section v-else-if="store.isInActiveCall" data-testid="restore-call-overlay"
+      class="fixed inset-0 z-30 grid place-content-center gap-5 bg-neutral-950 px-8 text-center text-white">
+      <div>
+        <h2 class="text-xl font-semibold">还有一通未结束的通话</h2>
+        <p class="mt-2 text-sm text-neutral-300">此页面尚未开启麦克风和摄像头。</p>
+      </div>
+      <div class="flex justify-center gap-3">
+        <button type="button" data-testid="resume-call-btn" class="rounded-full bg-emerald-600 px-4 py-2"
+          @click="store.resumeCallMedia()">恢复语音</button>
+        <button type="button" data-testid="discard-call-btn" class="rounded-full bg-red-600 px-4 py-2"
+          @click="store.hangupCall()">挂断</button>
+      </div>
+    </section>
     <SettingsModal />
     <DiagnosticsDrawer />
 

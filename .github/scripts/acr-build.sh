@@ -65,6 +65,7 @@ fi
 
 for arch in amd64 arm64; do
   tag="pocketfamily-candidate:ci-$arch"
+  smoke_port=13000
   if ! skopeo --override-os linux --override-arch "$arch" copy --format v2s2 \
     "oci-archive:$output" "docker-daemon:$tag" >"$log" 2>&1; then
     die "Could not load the $arch candidate for a private smoke test."
@@ -75,6 +76,8 @@ for arch in amd64 arm64; do
   if ! container=$(docker run --detach --platform "linux/$arch" --network none --read-only \
     --tmpfs /app/data:rw,uid=1000,gid=1000,mode=0700 \
     --tmpfs /tmp:rw,mode=1777 --cap-drop ALL --security-opt no-new-privileges=true \
+    --health-interval 2s --health-start-period 5s \
+    -e "PORT=$smoke_port" \
     -e HOST=127.0.0.1 -e MEDIAMTX_WEBRTC_URL=http://127.0.0.1:18889 \
     -e JWT_SECRET=synthetic-ci-smoketest-jwt-not-a-live-secret \
     -e ADMIN_SECRET=synthetic-ci-smoketest-admin "$tag" 2>"$log"); then
@@ -82,11 +85,15 @@ for arch in amd64 arm64; do
   fi
   passed=false
   for attempt in {1..45}; do
-    if docker exec "$container" node -e '
+    # Override only probe scheduling, not its command: the image-provided
+    # healthcheck must itself succeed with the nondefault internal PORT.
+    if [[ "$(docker inspect --format '{{.State.Health.Status}}' "$container" 2>"$log")" == healthy ]] &&
+      docker exec "$container" node -e '
       const assert = require("node:assert/strict");
       async function smoke() {
         assert.equal(process.getuid(), 1000);
-        const base = "http://127.0.0.1:3000";
+        assert.equal(process.env.PORT, process.argv[1]);
+        const base = "http://127.0.0.1:" + process.argv[1];
         const get = p => fetch(base + p, {signal: AbortSignal.timeout(3_000)});
         const health = await get("/api/health");
         assert.ok(health.ok && (await health.json()).status === "ok");
@@ -96,14 +103,14 @@ for arch in amd64 arm64; do
         assert.ok(manifest.ok && typeof (await manifest.json()).name === "string");
       }
       smoke().catch(() => process.exitCode = 1);
-    ' >"$log" 2>&1; then
+    ' "$smoke_port" >"$log" 2>&1; then
       passed=true
       break
     fi
     if [[ "$(docker inspect --format '{{.State.Running}}' "$container" 2>"$log")" != true ]]; then break; fi
     sleep 1
   done
-  [[ "$passed" == true ]] || die "The $arch health and PWA smoke test did not pass."
+  [[ "$passed" == true ]] || die "The $arch Docker healthcheck, API or PWA did not pass on the nondefault port."
   docker rm -f "$container" >"$log" 2>&1
   container=
   printf 'Synthetic production image smoke test passed: linux/%s.\n' "$arch"

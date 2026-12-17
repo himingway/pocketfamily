@@ -193,6 +193,24 @@ class NativeAudioPeer private constructor(
         if (!closed && track != null) applyMute(track, muted)
     }
 
+    /** Only the numeric outbound primary video RTP counters; never SDP, endpoints or credentials. */
+    @Synchronized fun videoProgress(consume: Consumer<VideoRtpWatch.Sample>) {
+        if (closed) return
+        peer.getStats { report ->
+            for (row in report.statsMap.values) {
+                val values = row.members
+                if (row.type != "outbound-rtp" || (values["kind"] ?: values["mediaType"]) != "video") continue
+                val frames = (values["framesEncoded"] as? Number)?.toLong() ?: continue
+                val packets = (values["packetsSent"] as? Number)?.toLong() ?: continue
+                // Skip rows without primary-video counters (e.g., RTX).
+                if (frames > 0 && packets > 0) {
+                    consume.accept(VideoRtpWatch.Sample(row.id, frames, packets))
+                    break
+                }
+            }
+        }
+    }
+
     // Log only codec metadata and numeric RTP counters, never SDP or credentials.
     @Synchronized fun inspectVideoSend(consume: Consumer<String>) {
         if (closed) return

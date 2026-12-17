@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
@@ -288,8 +289,45 @@ describe("Full Control Server HTTP + WebSocket + Mock MediaMTX E2E", () => {
     await homeWs.waitFor((m) => m.type === "call:ended" && m.call.id === callId2);
     expect(instance.callManager.currentCall).toBeNull();
 
+    // 12. A native client advertises audio-only call signaling, while its own video remains opt-in.
+    const nativeHome = await createWsCollector(
+      `${wsBase}/ws?token=${encodeURIComponent(home.accessToken)}&callModes=voice`,
+    );
+    const dad3 = await pair(await createInvite("dad"), "Browser");
+    const dad3Ws = await createWsCollector(`${wsBase}/ws?token=${encodeURIComponent(dad3.accessToken)}`);
+    await dad3Ws.waitFor(
+      (m) => m.type === "presence:sync" && m.presence.homeVoiceOnly === true &&
+        m.presence.capabilities?.callAttemptId === true,
+    );
+    for (const mode of ["external", "video"] as const) {
+      const attemptId = randomUUID();
+      dad3Ws.ws.send(JSON.stringify({ type: "call:initiate", mode, attemptId }));
+      const offered = await dad3Ws.waitFor(
+        (m) => m.type === "call:state" && m.call?.attemptId === attemptId,
+      );
+      if (offered.type !== "call:state" || !offered.call) throw new Error("missing call");
+      const id = offered.call.id;
+      expect(offered.call.mode).toBe("voice");
+
+      const peerOffer = await nativeHome.waitFor((m) => m.type === "call:state" && m.call?.id === id);
+      expect(peerOffer).toMatchObject({ call: { mode: "voice" } });
+      if (peerOffer.type === "call:state") expect(peerOffer.call?.attemptId).toBeUndefined();
+
+      // In the second iteration the callee's accept can land before the caller's cancellation.
+      if (mode === "video") {
+        nativeHome.ws.send(JSON.stringify({ type: "call:accept", callId: id }));
+        await dad3Ws.waitFor((m) => m.type === "call:state" && m.call?.id === id && m.call.status === "active");
+      }
+      dad3Ws.ws.send(JSON.stringify({ type: "call:cancel_attempt", attemptId }));
+      await dad3Ws.waitFor((m) => m.type === "call:attempt_cancelled" && m.attemptId === attemptId);
+      await nativeHome.waitFor((m) => m.type === "call:ended" && m.call.id === id);
+      expect(instance.callManager.currentCall).toBeNull();
+    }
+
     dadWs.ws.close();
     dad2Ws.ws.close();
     homeWs.ws.close();
+    nativeHome.ws.close();
+    dad3Ws.ws.close();
   });
 });

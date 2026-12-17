@@ -7,7 +7,9 @@ on:
 permissions: {}
 
 concurrency:
-  group: public-docker-main
+  # Only duplicate runs for this exact content supersede one another. A docs
+  # push cannot cancel the build selected for the immediately preceding SHA.
+  group: public-docker-main-${{ github.sha }}
   cancel-in-progress: true
 
 defaults:

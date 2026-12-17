@@ -42,6 +42,14 @@ export interface CallManagerConfig {
   bothPeersDisconnectGraceMs?: number;
 }
 
+interface CallAttempt {
+  id: string;
+  deviceId: string;
+}
+
+const MAX_UNKNOWN_MEDIA_RETRIES = 2;
+const UNKNOWN_MEDIA_RETRY_MS = 10_000;
+
 interface BoundDisconnectTimer {
   timer: ReturnType<typeof setTimeout>;
   callId: string;
@@ -94,6 +102,7 @@ export class CallManager {
   private readonly hooks: CallManagerHooks;
 
   private activeCall: CallSessionSnapshot | null = null;
+  private callAttempt: CallAttempt | null = null;
   private generation = 0;
   private ringTimer: ReturnType<typeof setTimeout> | null = null;
   private disconnectTimers = new Map<MemberRole, BoundDisconnectTimer>();
@@ -108,6 +117,14 @@ export class CallManager {
 
   get currentCall(): CallSessionSnapshot | null {
     return this.activeCall ? { ...this.activeCall, media: { ...this.activeCall.media } } : null;
+  }
+
+  /** Keep the originator correlation ID out of the peer snapshot and call history. */
+  currentCallForDevice(deviceId?: string): CallSessionSnapshot | null {
+    const call = this.currentCall;
+    return call && this.callAttempt && this.callAttempt.deviceId === deviceId
+      ? { ...call, attemptId: this.callAttempt.id }
+      : call;
   }
 
   get currentGeneration(): number {
@@ -138,8 +155,14 @@ export class CallManager {
     return this.getAuthorizedCallContext(role) !== null;
   }
 
-  initiate(callerRole: MemberRole, mode: CallMode, nowMs = Date.now()): CallSessionSnapshot {
+  initiate(
+    callerRole: MemberRole, mode: CallMode, nowMs = Date.now(), attempt?: CallAttempt,
+  ): CallSessionSnapshot {
     if (this.activeCall) {
+      if (attempt && this.callAttempt?.id === attempt.id &&
+          this.callAttempt.deviceId === attempt.deviceId && this.activeCall.callerRole === callerRole) {
+        return this.currentCallForDevice(attempt.deviceId)!;
+      }
       throw new CallError("BUSY", "Another call session is already active or ringing");
     }
 
@@ -160,6 +183,7 @@ export class CallManager {
     };
 
     this.activeCall = call;
+    this.callAttempt = attempt ?? null;
     this.startRingTimer(call.id);
     this.hooks.onCallStateChanged(this.currentCall);
     this.hooks.onIncomingCall?.(this.currentCall!);
@@ -222,6 +246,12 @@ export class CallManager {
       throw new CallError("FORBIDDEN", "Only the caller can cancel an outgoing call");
     }
     return this.terminate("cancelled", nowMs);
+  }
+
+  cancelAttempt(actorRole: MemberRole, deviceId: string, attemptId: string): void {
+    if (!this.activeCall || this.activeCall.callerRole !== actorRole ||
+        this.callAttempt?.deviceId !== deviceId || this.callAttempt.id !== attemptId) return;
+    this.hangup(actorRole, this.activeCall.id);
   }
 
   hangup(actorRole: MemberRole, callId: string, nowMs = Date.now()): CallSessionSnapshot {
@@ -430,7 +460,7 @@ export class CallManager {
     this.clearOrphanTimer();
   }
 
-  private startOrphanTimer(ms: number): void {
+  private startOrphanTimer(ms: number, unknownRetries = 0, delayMs = ms): void {
     this.clearOrphanTimer();
     const epoch = this.orphanEpoch;
     const callId = this.activeCall?.id;
@@ -452,40 +482,23 @@ export class CallManager {
         return;
       }
 
-      // Independent Media Plane liveness probe: if MediaMTX confirms live SRTP media on
-      // call/dad or call/home (e.g. BOTH phones are locked iPhones talking over Bluetooth!),
-      // keep the call alive and re-probe on the next interval!
-      void this.hooks
-        .isMediaPlaneAlive()
-        .then((alive) => {
-          if (epoch !== this.orphanEpoch) return;
-          if (
-            !this.activeCall ||
-            this.activeCall.id !== callId ||
-            !(this.disconnectedRoles.has("dad") && this.disconnectedRoles.has("home"))
-          ) {
-            return;
-          }
-          if (alive === true) {
-            this.startOrphanTimer(ms);
-            return;
-          }
+      // A control API error says nothing about SRTP. Retry a bounded number of times
+      // so a brief MediaMTX control-plane outage cannot sever a healthy call.
+      const probe = this.hooks.isMediaPlaneAlive;
+      void Promise.resolve().then(() => probe()).catch(() => null).then((alive) => {
+        if (epoch !== this.orphanEpoch || this.activeCall?.id !== callId ||
+            !this.disconnectedRoles.has("dad") || !this.disconnectedRoles.has("home")) return;
+        if (alive === true) {
+          this.startOrphanTimer(ms);
+        } else if (alive === null && unknownRetries < MAX_UNKNOWN_MEDIA_RETRIES) {
+          this.startOrphanTimer(ms, unknownRetries + 1, Math.min(ms, UNKNOWN_MEDIA_RETRY_MS));
+        } else {
           this.terminate("peer_disconnected", Date.now());
-        })
-        .catch(() => {
-          if (epoch !== this.orphanEpoch) return;
-          if (
-            this.activeCall &&
-            this.activeCall.id === callId &&
-            this.disconnectedRoles.has("dad") &&
-            this.disconnectedRoles.has("home")
-          ) {
-            this.terminate("peer_disconnected", Date.now());
-          }
-        });
+        }
+      });
     };
 
-    this.orphanTimer = setTimeout(onOrphanTick, ms);
+    this.orphanTimer = setTimeout(onOrphanTick, delayMs);
   }
 
   private clearOrphanTimer(): void {
@@ -510,6 +523,7 @@ export class CallManager {
       media: { ...this.activeCall!.media },
     };
     this.activeCall = null;
+    this.callAttempt = null;
 
     const historyEntry: CallHistoryEntry = {
       id: ended.id,

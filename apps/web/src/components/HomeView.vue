@@ -450,7 +450,7 @@ onBeforeUnmount(() => {
             class="px-3.5 py-2 rounded-full text-xs font-medium pf-btn-accent active:scale-95 transition"
             @click="startExternalCallFromFullscreen()"
           >
-            外置镜头通话
+            {{ store.peerVoiceOnly ? "语音＋本机看 Pocket" : "外置镜头通话" }}
           </button>
         </div>
 
@@ -528,8 +528,8 @@ onBeforeUnmount(() => {
           </svg>
         </div>
         <div>
-          <p class="text-sm font-semibold">视频通话</p>
-          <p class="text-xs mt-0.5" style="color: var(--pf-muted)">面对面聊聊</p>
+          <p class="text-sm font-semibold">{{ store.peerVoiceOnly ? "语音＋可选手机视频" : "视频通话" }}</p>
+          <p class="text-xs mt-0.5" style="color: var(--pf-muted)">{{ store.peerVoiceOnly ? "接通后可各自开启视频" : "面对面聊聊" }}</p>
         </div>
       </button>
 

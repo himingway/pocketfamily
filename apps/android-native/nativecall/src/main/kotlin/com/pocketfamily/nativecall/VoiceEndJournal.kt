@@ -37,14 +37,16 @@ class VoiceEndJournal(directory: File, origin: URI, role: RtcWire.Role, deviceId
         Unit
     }
 
-    /** Check only the first authoritative snapshot; never apply a tombstone to a later ring. */
-    fun restore(id: String?, now: Long): Boolean = synchronized(lock) {
+    /** Check only the first authoritative snapshot; never apply a tombstone to a later ring.
+     * An outgoing cancellation may have been recorded before a server call ID existed. */
+    @JvmOverloads
+    fun restore(id: String?, now: Long, attemptId: String? = null): Boolean = synchronized(lock) {
         if (pairingEpoch != epoch || checked) return false
         checked = true
         val bytes = read() ?: return false
         val issued = ByteBuffer.wrap(bytes).long
-        if (id == null || issued <= 0 || issued > now || now - issued >= TTL ||
-            !MessageDigest.isEqual(encode(id, issued), bytes)) {
+        if (issued <= 0 || issued > now || now - issued >= TTL ||
+            !(matches(id, issued, bytes) || matches(attemptId?.let(::attemptKey), issued, bytes))) {
             file.delete()
             return false
         }
@@ -59,6 +61,11 @@ class VoiceEndJournal(directory: File, origin: URI, role: RtcWire.Role, deviceId
         owned = null
         if (read()?.contentEquals(expected) == true) file.delete()
     }
+
+    fun rememberAttempt(id: String, now: Long) = remember(attemptKey(id), now)
+
+    private fun matches(id: String?, now: Long, bytes: ByteArray) =
+        id != null && MessageDigest.isEqual(encode(id, now), bytes)
 
     private fun encode(id: String, now: Long): ByteArray {
         val timestamp = ByteBuffer.allocate(8).putLong(now).array()
@@ -76,6 +83,7 @@ class VoiceEndJournal(directory: File, origin: URI, role: RtcWire.Role, deviceId
         private val lock = Any()
         private var epoch = 0L
         private fun digest(input: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(input)
+        private fun attemptKey(id: String) = "attempt:$id"
 
         @JvmStatic fun clear(directory: File) = synchronized(lock) {
             epoch++ // Retire queued writes from the pairing being forgotten.

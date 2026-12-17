@@ -56,9 +56,16 @@ class MainActivity : Activity() {
     private var notificationAsked = false
     private class VoiceRequest(val owner: VoiceCallService.LocalBinder, val incomingId: String?)
     private var permissionWork: VoiceRequest? = null
-    private var incomingCallId: String? = null
+    private var consentCallId: String? = null
+    private var ringingCallId: String? = null
+    private var silencedCallId: String? = null
+    private var resumed = false
+    private lateinit var ringer: ForegroundCallRinger
     private val cameraGate = ForegroundCameraGate()
     private var cameraTicket: ForegroundCameraGate.Ticket? = null
+    private var cameraConsent: ForegroundCameraGate.Ticket? = null
+    private var cameraRetry: Runnable? = null
+    private var cameraRetried = false
     private var cameraStream: NativeCameraPublisher? = null
     private var cameraCallId: String? = null
     private var cameraPermissionPending = false
@@ -81,12 +88,15 @@ class MainActivity : Activity() {
             preview.stop()
             home.watchButton.isEnabled = false
             session = null
+            ringingCallId = null
+            ringer.stop()
             label.text = "通话服务未连接。"
         }
     }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        ringer = ForegroundCallRinger(this)
         build()
     }
 
@@ -96,6 +106,7 @@ class MainActivity : Activity() {
         preview = PocketPreviewPanel(home.surface, home.status, home.watchButton) { requested ->
             home.updateWatching(requested)
             if (!requested) setPocketFullscreen(false)
+            updateKeepScreenOn()
         }
         home.watchButton.isEnabled = false
         label = home.copy("正在读取本地配对…").apply {
@@ -113,6 +124,7 @@ class MainActivity : Activity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         }.also { home.space(fields, it, 14) }
         invite = home.field().apply {
+            tag = "native_pairing_invite"
             setSingleLine(true)
             hint = "一次性配对码"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -123,8 +135,11 @@ class MainActivity : Activity() {
         val actions = home.card("语音通话")
         accounts = actions
         call = button(actions, "发起语音通话", { withMic(null) }, FamilyHomeView.Tone.PRIMARY)
-        accept = button(actions, "接听语音", { incomingCallId?.let(::withMic) }, FamilyHomeView.Tone.PRIMARY)
-        hangup = button(actions, "结束 / 拒接", { session?.hangup() }, FamilyHomeView.Tone.DANGER)
+        accept = button(actions, "接听语音", { consentCallId?.let(::withMic) }, FamilyHomeView.Tone.PRIMARY)
+        hangup = button(actions, "结束 / 拒接", {
+            silenceRing()
+            session?.hangup()
+        }, FamilyHomeView.Tone.DANGER)
         mute = button(actions, "静音", { session?.mute() })
         route = button(actions, "音频输出", ::chooseRoute)
         activeRoute = home.copy("").apply { tag = "native_active_route" }
@@ -136,7 +151,7 @@ class MainActivity : Activity() {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             setPadding(0, home.dp(5), 0, home.dp(2))
         }.also(actions::addView)
-        peerCamera = PeerPhoneCameraPanel(this, observer).also { actions.addView(it.view) }
+        peerCamera = PeerPhoneCameraPanel(this, observer, ::updateKeepScreenOn).also { actions.addView(it.view) }
         val manage = home.vertical().apply { visibility = View.GONE }
         settings = manage
         settingsToggle = home.makeButton("本机设置", FamilyHomeView.Tone.SECONDARY) {
@@ -146,6 +161,7 @@ class MainActivity : Activity() {
         }
         pairedHost = home.copy("")
         home.space(manage, pairedHost)
+        home.space(manage, home.copy("请保持 PocketFamily 打开以接收来电。已接通的语音可以在锁屏后继续。"))
         forget = button(manage, "清除此机配对", ::confirmForget, FamilyHomeView.Tone.DANGER)
 
         val voiceContent = home.vertical()
@@ -259,8 +275,11 @@ class MainActivity : Activity() {
     private fun render(state: VoiceCallService.State) {
         if (!visible) return
         val paired = state.host != null
-        if (state.incomingCallId != null && state.incomingCallId != incomingCallId) setPocketFullscreen(false)
-        incomingCallId = state.incomingCallId
+        if (state.incomingCallId != null && state.incomingCallId != consentCallId) setPocketFullscreen(false)
+        consentCallId = state.incomingCallId
+        ringingCallId = state.incomingCallId.takeIf { state.call.isIncoming() }
+        if (silencedCallId != ringingCallId) silencedCallId = null
+        syncRing()
         home.updatePairing(!state.loading && paired)
         home.watchButton.isEnabled = paired && !state.loading && state.call != VoiceCallSession.Screen.AUTH_UNAVAILABLE
         settingsToggle.visibility = if (!state.loading && paired) View.VISIBLE else View.GONE
@@ -285,6 +304,10 @@ class MainActivity : Activity() {
             VoiceCallSession.Screen.IDLE -> "已连接 · 可发起语音"
             VoiceCallSession.Screen.DIALING, VoiceCallSession.Screen.OUTGOING -> "等待家人接听"
             VoiceCallSession.Screen.INCOMING -> "收到家人的语音来电"
+            VoiceCallSession.Screen.INCOMING_AUDIO_ONLY -> "收到视频来电，可先接听语音；摄像头默认关闭"
+            VoiceCallSession.Screen.RECOVERABLE -> "上一通话未结束，恢复语音时麦克风默认静音"
+            VoiceCallSession.Screen.RECOVERABLE_OFFLINE -> "上一通话未结束 · 可先挂断，联网后同步"
+            VoiceCallSession.Screen.RECONNECTING -> "信令重连中 · 可静音或挂断"
             VoiceCallSession.Screen.CONNECTING -> "语音连接中"
             VoiceCallSession.Screen.IN_CALL -> "语音通话中"
             VoiceCallSession.Screen.ENDING -> "已在本机挂断，等待同步"
@@ -298,10 +321,14 @@ class MainActivity : Activity() {
             state.notice?.let { append('\n').append(it) }
         }
         call.isEnabled = screen == VoiceCallSession.Screen.IDLE
-        accept.isEnabled = screen == VoiceCallSession.Screen.INCOMING
+        accept.isEnabled = screen.canConsent()
+        accept.text = when (screen) {
+            VoiceCallSession.Screen.RECOVERABLE -> "恢复语音"
+            VoiceCallSession.Screen.INCOMING_AUDIO_ONLY -> "仅接听语音"
+            else -> "接听语音"
+        }
         mute.isEnabled = screen.canMute()
-        hangup.isEnabled = screen.canMute() || screen == VoiceCallSession.Screen.INCOMING ||
-            screen == VoiceCallSession.Screen.DIALING || screen == VoiceCallSession.Screen.OUTGOING
+        hangup.isEnabled = screen.canEnd()
         val canRoute = screen.hasVoiceOutput() && state.route != null
         route.visibility = if (canRoute) View.VISIBLE else View.GONE
         activeRoute.visibility = route.visibility
@@ -336,7 +363,7 @@ class MainActivity : Activity() {
 
     private fun updateCamera(currentCall: String?) {
         if (currentCall != cameraCallId || !visible) {
-            cameraTicket = null
+            cancelCamera()
             cameraStatus.text = ""
         }
         cameraCallId = currentCall
@@ -345,8 +372,9 @@ class MainActivity : Activity() {
         val showCamera = visible && currentCall != null
         cameraButton.visibility = if (showCamera) View.VISIBLE else View.GONE
         cameraStatus.visibility = if (showCamera && cameraStatus.text.isNotEmpty()) View.VISIBLE else View.GONE
-        cameraButton.text = if (cameraStream == null) "开启视频" else "关闭视频"
+        cameraButton.text = if (cameraConsent == null) "开启视频" else "关闭视频"
         cameraButton.isEnabled = !cameraPermissionPending
+        updateKeepScreenOn()
     }
 
     private fun cameraText(text: String) {
@@ -354,18 +382,29 @@ class MainActivity : Activity() {
         updateCamera(cameraCallId)
     }
 
+    private fun cancelCamera() {
+        cameraConsent = null
+        cameraTicket = null
+        cameraRetry?.let(window.decorView::removeCallbacks)
+        cameraRetry = null
+        cameraGate.stop()
+    }
+
     private fun toggleCamera() {
         if (!visible || cameraCallId == null || session == null || cameraPermissionPending) return
-        if (cameraStream != null) {
-            cameraTicket = null
-            cameraGate.stop()
+        if (cameraConsent != null) {
+            cancelCamera()
             peerCamera.stop()
             cameraText("")
             return
         }
         if (permissionWork != null) return
-        cameraTicket = cameraGate.request() ?: return
+        val ticket = cameraGate.request() ?: return
+        cameraTicket = ticket
+        cameraConsent = ticket
+        cameraRetried = false
         peerCamera.start()
+        updateKeepScreenOn()
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             cameraPermissionPending = true
             cameraButton.isEnabled = false
@@ -377,18 +416,30 @@ class MainActivity : Activity() {
         cameraPermissionPending = false
         val ticket = cameraTicket
         cameraTicket = null
-        val owner = session
-        if (!visible || owner == null || ticket == null) {
+        if (!visible || session == null || ticket == null || cameraConsent !== ticket) {
             updateCamera(cameraCallId)
             return
         }
-        if (!cameraGate.permissionResult(ticket, granted) || !cameraGate.begin(ticket)) {
+        if (!cameraGate.permissionResult(ticket, granted)) {
+            cancelCamera()
             cameraText(if (granted) "" else "未取得摄像头权限，仍可看对方，语音不受影响。")
+            return
+        }
+        startCamera(ticket)
+    }
+
+    private fun startCamera(ticket: ForegroundCameraGate.Ticket) {
+        val owner = session
+        if (!visible || cameraConsent !== ticket || owner == null) return
+        val granted = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (!granted || !cameraGate.begin(ticket)) {
+            cancelCamera()
+            cameraText("本次通话无法开启摄像头。")
             return
         }
         val started = owner.openCamera(observer, cameraCallId)
         if (started == null) {
-            cameraGate.failed(ticket)
+            cancelCamera()
             cameraText("本次通话无法开启摄像头。")
             return
         }
@@ -398,38 +449,78 @@ class MainActivity : Activity() {
             owner.closeCamera(started)
         }) {
             cameraStream = null
+            cancelCamera()
             updateCamera(cameraCallId)
             return
         }
         cameraText("正在连接手机摄像头…")
         started.ready().whenComplete { _, error ->
             runOnUiThread {
-                if (!visible || cameraStream !== started) return@runOnUiThread
-                if (error == null) {
-                    cameraText("正在发送手机画面")
-                    return@runOnUiThread
-                }
-                cameraGate.failed(ticket)
-                val cause = if (error is CompletionException) error.cause else error
-                val failure = cause as? RtcHttpTransport.Failure
-                cameraText(when {
-                    failure?.cameraNotConfigured == true -> "服务器尚未开启本机摄像头，语音仍可使用。"
-                    failure?.status == 404 -> "服务器没有提供可用的本机摄像头接口，请检查版本或视频配置。"
-                    else -> "未能开启本机摄像头，语音仍可使用。"
-                })
+                if (error == null && visible && cameraConsent === ticket && cameraStream === started)
+                    cameraText("正在发送手机画面 · 对方接收尚未确认")
             }
         }
         started.stopped().whenComplete { _, _ ->
             runOnUiThread {
-                if (!visible || cameraStream !== started) return@runOnUiThread
-                cameraGate.failed(ticket)
-                cameraText("摄像头已停止；语音不受影响。")
+                if (!visible || cameraConsent !== ticket || cameraStream !== started) return@runOnUiThread
+                val error = started.failure()
+                val cause = if (error is CompletionException) error.cause else error
+                if (cause is NativeCameraPublisher.StreamInterrupted && !cameraRetried && cameraGate.retry(ticket)) {
+                    cameraRetried = true
+                    cameraText("视频发送中断，正在重连；语音不受影响。")
+                    val action = Runnable {
+                        cameraRetry = null
+                        if (visible && cameraConsent === ticket && cameraCallId != null) startCamera(ticket)
+                    }
+                    cameraRetry = action
+                    window.decorView.postDelayed(action, 1000)
+                } else {
+                    cancelCamera()
+                    val failure = cause as? RtcHttpTransport.Failure
+                    cameraText(when {
+                        failure?.cameraNotConfigured == true -> "服务器尚未开启本机摄像头，语音仍可使用。"
+                        failure?.status == 404 -> "服务器没有提供可用的本机摄像头接口，请检查版本或视频配置。"
+                        cause is NativeCameraPublisher.StreamInterrupted -> "视频发送中断，请重新开启；语音仍可使用。"
+                        error == null -> "摄像头已停止；语音不受影响。"
+                        else -> "未能开启本机摄像头，语音仍可使用。"
+                    })
+                }
             }
         }
     }
 
+    private fun updateKeepScreenOn() {
+        val videoRequested = visible && (cameraConsent != null ||
+            (::peerCamera.isInitialized && peerCamera.isWatching) ||
+            (::preview.isInitialized && preview.isWatching))
+        if (videoRequested) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun syncRing() {
+        ringer.update(ringingCallId.takeIf { resumed && it != silencedCallId })
+    }
+
+    private fun silenceRing() {
+        silencedCallId = ringingCallId
+        ringer.stop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        syncRing()
+    }
+
+    override fun onPause() {
+        resumed = false
+        ringer.stop()
+        super.onPause()
+    }
+
     private fun withMic(expectedId: String?) {
         if (!visible || permissionWork != null) return
+        if (expectedId != null) silenceRing()
         // Permission dialogs may outlive the ring (or even its service binding).
         val event = VoiceRequest(session ?: return, expectedId)
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -439,7 +530,7 @@ class MainActivity : Activity() {
     }
 
     private fun current(event: VoiceRequest) = visible && session === event.owner &&
-        if (event.incomingId != null) accept.isEnabled && incomingCallId == event.incomingId else call.isEnabled
+        if (event.incomingId != null) accept.isEnabled && consentCallId == event.incomingId else call.isEnabled
 
     private fun submit(event: VoiceRequest) {
         if (current(event)) event.owner.begin(event.incomingId != null, event.incomingId)
@@ -487,7 +578,9 @@ class MainActivity : Activity() {
         updateCamera(null)
         preview.stop()
         permissionWork = null
-        incomingCallId = null
+        consentCallId = null
+        ringingCallId = null
+        ringer.stop()
         session?.detach(observer)
         session = null
         if (bound) unbindService(connection)
