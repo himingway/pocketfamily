@@ -80,7 +80,7 @@ pnpm test:e2e
 ## 文档索引
 
 - [部署指南](docs/deployment.md)：自托管 Docker Compose、MediaMTX 最小权限配置与运维说明
-- [发版指南](docs/release.md)：语义化版本标签、GHCR 多架构镜像发布与 Android 签名发版流程
+- [发版指南](docs/release.md)：手动发版流程、`release` 环境审批、GHCR 多架构镜像发布与 Android 打包说明
 - [CI 测试说明](docs/ci.md)：PR / 主分支自动化测试路由、Android 模拟器矩阵与 Docker 冒烟测试
 - [Android 客户端文档](apps/android-native/README.md)：Android 编译、签名、全屏观看与双向视频说明
 - [更新日志](CHANGELOG.md)：版本变更记录

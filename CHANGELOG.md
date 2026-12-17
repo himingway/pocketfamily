@@ -5,7 +5,7 @@
 ## [Unreleased]
 
 ### Added
-- 新增自动化发版工作流（`.github/workflows/release.yml`），支持推送 `v*.*.*` 标签后自动发布多架构（`linux/amd64`、`linux/arm64`）GHCR 镜像与 GitHub Release（附带 Android Release APK 及 `SHA256SUMS.txt`）
+- 新增手动发版工作流（`.github/workflows/release.yml`），通过 `workflow_dispatch` 与 `release` 环境门禁手动发布多架构（`linux/amd64`、`linux/arm64`）GHCR 镜像与 GitHub Release（附带 Android Release APK 及 `SHA256SUMS.txt`）
 - 新增 Android Release 构建与外部签名配置支持（`PF_VERSION_NAME`、`PF_VERSION_CODE`、`PF_SIGNING_*`），并关闭 APK 中非必要依赖元数据块
 - 新增自托管部署模板目录 `deploy/`（`docker-compose.yml`、`.env.example`、`mediamtx.example.yml`）
 - 新增中文项目文档（`README.md`、`docs/deployment.md`、`docs/release.md`、`docs/ci.md`、`apps/android-native/README.md`）与 MIT 开源协议（`LICENSE`）

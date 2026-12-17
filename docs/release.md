@@ -1,13 +1,13 @@
 # 发版指南
 
-本仓库通过 GitHub Actions（[.github/workflows/release.yml](../.github/workflows/release.yml)）自动化构建、验证并发布以下正式产物：
+本仓库通过手动触发的 GitHub Actions 工作流（[.github/workflows/release.yml](../.github/workflows/release.yml)）构建、验证并发布以下正式产物，不会因为推送代码或打标签而自动外发：
 
 1. **多架构 Docker 镜像**（`linux/amd64`、`linux/arm64`），推送至 GitHub Container Registry（`ghcr.io/<owner>/<repo>`）
-2. **Android Release APK** 与 `SHA256SUMS.txt`，自动附带至对应的 **GitHub Release**
+2. **Android Release APK** 与 `SHA256SUMS.txt`，附带至对应的 **GitHub Release**
 
-## 1. 版本号与标签规范
+## 1. 版本号规范
 
-发版标签严格遵循语义化版本（SemVer）：
+发版版本号遵循语义化版本（SemVer，输入时 `v0.2.0` 或 `0.2.0` 均可，工作流会自动规范为 `v0.2.0`）：
 
 - 正式版：`vMAJOR.MINOR.PATCH`（例如 `v0.2.0`、`v1.0.0`）
 - 预发布版：`vMAJOR.MINOR.PATCH-prerelease`（例如 `v0.3.0-alpha.1`、`v0.3.0-beta.1`、`v0.3.0-rc.1`）
@@ -22,78 +22,87 @@
   - 所有发版都会推送：`vX.Y.Z[-pre]`、`X.Y.Z[-pre]`、`sha-<12位提交哈希>`
   - 仅正式版（无预发布后缀）额外更新：`X.Y`、`X`、`latest`
 
-## 2. 一次性发版前配置
+## 2. 仓库环境配置（一次性）
 
-### 2.1 GHCR 镜像包权限
+### 2.1 创建受保护的 `release` Environment（推荐）
 
-- `release.yml` 使用工作流内置的 `GITHUB_TOKEN`（最小权限 `packages: write`）向当前仓库对应的 GHCR 空间推送镜像，无需额外 PAT。
-- 首次发版后，如需让所有用户免登录拉取镜像，请在 GitHub 仓库的 **Packages → pocketfamily → Package settings** 中将镜像包可见性设置为 **Public**。
+正式发布步骤（`publish` job）绑定了名为 `release` 的 GitHub Environment：
 
-### 2.2 Android 正式签名配置（可选但推荐）
+1. 进入仓库 **Settings → Environments → New environment**，名称填写 `release`。
+2. 勾选 **Required reviewers** 并添加仓库维护者（开启后，每次勾选 `publish = true` 正式发版时，会在 Web/Android 预检通过后暂停并等待人工点击确认）。
+3. 在 **Deployment branches and tags** 中选择 **Selected branches and tags**，仅允许分支 `main`（如需在已有 tag 上重跑，可额外添加规则 `v*.*.*`）。
+4. **无需配置任何 Docker Secret**：GHCR 推送直接使用工作流内置的 `GITHUB_TOKEN`（最小权限 `packages: write`）。首次发版成功后，可在仓库 **Packages → pocketfamily → Package settings** 将镜像包设为 **Public** 以便免登录拉取。
 
-若未配置签名 Secrets，发版流程会自动产出未签名的 `pocketfamily-android-<tag>-unsigned.apk`（并在 Release Notes 中明确标注），不会阻止发版。
+### 2.2 Android 签名说明（无签名也可正常发版）
 
-建议配置正式签名密钥，使发布的 APK 可直接安装并平滑覆盖升级：
+- **当前无 Android 正式签名密钥时**：不需要配置任何 Android Secrets。发版流程仍会完整构建并校验未签名的 `pocketfamily-android-<tag>-unsigned.apk` 与 `SHA256SUMS.txt` 并上传至 GitHub Release（注意：Android 系统无法直接安装未签名 APK，需在安装前自行签名）。
+- **后续如需产出可直接安装的已签名 APK**：不需要购买开发者账号，只需在仓库目录外的安全位置用 JDK 自带的 `keytool` 生成一套自签名 Keystore（**切勿提交到仓库**，务必使用密码管理器离线备份）。
+  - **隐私提示**：签名证书的 `Subject`（Owner/Issuer）字段会公开写入每个 APK，切勿填入真实姓名、城市、公司或邮箱，建议显式指定 `-dname "CN=PocketFamily"`。
 
-1. 在本地离线安全环境生成一次性的 Release Keystore（**切勿提交到仓库**，请妥善离线备份）：
+  ```sh
+  keytool -genkeypair -v \
+    -keystore ~/pocketfamily-release.jks \
+    -storetype PKCS12 \
+    -keyalg RSA -keysize 4096 -validity 10000 \
+    -alias pocketfamily \
+    -dname "CN=PocketFamily"
 
-   ```sh
-   keytool -genkeypair -v \
-     -keystore pocketfamily-release.jks \
-     -storetype PKCS12 \
-     -keyalg RSA -keysize 4096 -validity 10000 \
-     -alias pocketfamily
-   ```
+  # 核对证书内不含个人信息
+  keytool -list -v -keystore ~/pocketfamily-release.jks | grep -E 'Owner:|Issuer:|Valid'
 
-2. 将 Keystore 编码为单行 Base64：
+  # 转为单行 Base64
+  base64 -w 0 ~/pocketfamily-release.jks
+  ```
 
-   ```sh
-   base64 -w 0 pocketfamily-release.jks
-   ```
+  推荐将以下 4 个 Secrets 配置在受保护的 **Settings → Environments → `release` → Environment secrets** 中（而非 Repository secrets），使私钥仅在人工审批通过的正式发版任务中可见（必须 4 项同时配置，只配部分会报错中止）：
 
-3. 在 GitHub 仓库的 **Settings → Secrets and variables → Actions → Repository secrets** 中添加以下 4 个 Secrets（必须同时配置全部 4 项；若只配部分，工作流会主动报错以防静默产出未签名包）：
+  | Secret 名称 | 说明 |
+  | --- | --- |
+  | `ANDROID_KEYSTORE_BASE64` | Keystore 文件的 Base64 编码内容 |
+  | `ANDROID_KEYSTORE_PASSWORD` | Keystore 密码（`storePassword`） |
+  | `ANDROID_KEY_ALIAS` | 签名密钥别名（`keyAlias`） |
+  | `ANDROID_KEY_PASSWORD` | 密钥密码（`keyPassword`） |
 
-   | Secret 名称 | 说明 |
-   | --- | --- |
-   | `ANDROID_KEYSTORE_BASE64` | Release Keystore 文件的 Base64 编码内容 |
-   | `ANDROID_KEYSTORE_PASSWORD` | Keystore 密码（`storePassword`） |
-   | `ANDROID_KEY_ALIAS` | 签名密钥别名（`keyAlias`） |
-   | `ANDROID_KEY_PASSWORD` | 密钥密码（`keyPassword`） |
+## 3. 手动发版步骤
 
-## 3. 标准发版流程
+### 步骤 1：确认代码质量与变更日志
 
-### 步骤 1：确认主分支质量与变更日志
+1. 确认 `main` 分支最新提交 CI 全绿；涉及 Android 核心改动时，建议先在 **Actions → CI → Run workflow** 执行一次完整的 7 组模拟器测试。
+2. 更新 `CHANGELOG.md` 并合并到 `main`。
 
-1. 确认目标提交在 `main` 分支上 CI 全绿；涉及 Android 音视频或核心交互改动时，建议先通过 **Actions → CI → Run workflow** 执行一次完整 7 组模拟器验证。
-2. 更新 `CHANGELOG.md`，如有需要同步更新 `package.json` 及 `apps/android-native/app/build.gradle` 中的默认版本号。
+### 步骤 2：发版前演练（推荐）
 
-### 步骤 2：发版干跑演练（可选推荐）
+进入 **Actions → Release → Run workflow**：
+- Branch 选择 `main`
+- `version` 填入目标版本（如 `v0.2.0`，或留空）
+- `publish` 保持 **未勾选（`false`）**
 
-在 **Actions → Release → Run workflow** 中保持默认 `dry_run = true`（可填入预演标签如 `v0.2.0`），完整验证：
-- Web/Server 类型检查、单测与构建
-- `linux/amd64` + `linux/arm64` 镜像构建、OCI 结构检查与真实容器健康检查冒烟
-- Android JVM 单测、Release APK 构建、签名状态校验与测试资源隔离检查
+工作流会执行 Web/Server 检查、Android JVM 单测与未签名 Release APK 构建校验、以及 `linux/amd64` + `linux/arm64` 容器构建与冒烟测试，**不会**触发 `release` 环境审批，也不会推送镜像或创建 Release。
 
-干跑模式不会推送 GHCR 镜像，也不会创建 GitHub Release。
+### 步骤 3：手动执行正式发版
 
-### 步骤 3：打标签并触发正式发版
+再次进入 **Actions → Release → Run workflow**：
+- Branch 选择 `main`
+- `version` 填入目标版本（如 `v0.2.0`）
+- 勾选 **`publish = true`**
+
+执行流程：
+1. 先自动完成版本校验、Web/Server 测试构建与 Android Release APK 构建校验；
+2. 预检全部通过后进入 `release` 环境，等待你在页面点击 **Review deployments → Approve and deploy** 确认；
+3. 确认后自动完成双架构 Docker 构建冒烟、推送至 GHCR 并回读 Digest、（如配置了签名 Secrets 则签名 APK）、自动在目标提交上创建 Git 标签并发布 GitHub Release。
+
+> 如果目标版本号对应的 Git 标签已经存在且指向其他历史提交，工作流会直接报错中止，避免误覆盖历史版本。
+
+## 4. 本地构建 Android Release APK
+
+如需在本地构建未签名 Release APK：
 
 ```sh
-git checkout main
-git pull --ff-only
-git tag -a v0.2.0 -m "Release v0.2.0"
-git push origin v0.2.0
+cd apps/android-native
+./gradlew :nativecall:test :rtcandroid:testDebugUnitTest :app:assembleRelease
 ```
 
-推送 `v*.*.*` 标签后，`Release` 工作流会自动执行并在通过全部检查后：
-- 推送多架构镜像至 `ghcr.io/<owner>/<repo>` 并回读校验远端 Digest
-- 创建（或更新）对应的 GitHub Release，附带 APK、校验和、拉取命令与自动生成的变更记录
-
-若因外部网络波动导致某个步骤中断，可在解决问题后于 **Actions → Release → Run workflow** 中将 `dry_run` 设为 `false` 并指定已存在的 tag 重新运行，工作流会幂等补齐 Release 产物。
-
-## 4. 本地构建正式签名 APK
-
-如需在本地使用自己的签名文件构建 Release APK：
+如需本地签名构建：
 
 ```sh
 cd apps/android-native
@@ -105,6 +114,3 @@ PF_SIGNING_KEY_ALIAS=pocketfamily \
 PF_SIGNING_KEY_PASSWORD=... \
 ./gradlew :nativecall:test :rtcandroid:testDebugUnitTest :app:assembleRelease
 ```
-
-产物输出路径：`apps/android-native/app/build/outputs/apk/release/app-release.apk`。
-未提供签名变量时，产物为 `apps/android-native/app/build/outputs/apk/release/app-release-unsigned.apk`。
