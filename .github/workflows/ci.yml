@@ -1,0 +1,252 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      camera_track_budget:
+        description: 'Camera2 MediaMTX track timeout (qualified=12s, mediamtx-default=2s diagnostic)'
+        type: choice
+        options: [qualified, mediamtx-default]
+        default: qualified
+      run_emulators:
+        description: 'Run Android API 35 emulator integration matrix'
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ inputs.camera_track_budget || 'qualified' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  route:
+    name: Plan affected checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      web: ${{ steps.diff.outputs.web }}
+      android: ${{ steps.diff.outputs.android }}
+      android_profiles: ${{ steps.diff.outputs.android_profiles }}
+      docker: ${{ steps.diff.outputs.docker }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: ${{ github.event_name == 'push' && 0 || 2 }}
+          persist-credentials: false
+      - name: Run CI script unit tests
+        run: python3 -B .github/scripts/test-ci-scripts.py
+      - name: Classify changed paths
+        id: diff
+        env:
+          CI_PREVIOUS_SHA: ${{ github.event.before }}
+        run: python3 -B .github/scripts/route-ci.py
+
+  web:
+    name: Web & Server checks
+    needs: route
+    if: needs.route.outputs.web == 'true'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck monorepo
+        run: pnpm typecheck
+      - name: Run unit tests
+        run: pnpm test
+      - name: Build packages, server, and web
+        run: pnpm build
+      - name: Verify server CLI entry point
+        run: node apps/server/dist/cli.js --help
+      - name: Install Chromium for Playwright
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Run Playwright E2E tests
+        run: pnpm test:e2e
+
+  android-build:
+    name: Android JVM tests & APK build
+    needs: route
+    if: needs.route.outputs.android == 'focused' || needs.route.outputs.android == 'full'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-android-ci
+      - name: Run JVM tests and assemble Debug & unsigned Release APKs
+        run: >-
+          apps/android-native/gradlew -p apps/android-native --no-daemon --console plain
+          :nativecall:test :rtcandroid:testDebugUnitTest
+          :rtcandroid:assembleDebug :rtcandroid:assembleDebugAndroidTest
+          :app:assembleDebug :app:assembleDebugAndroidTest :app:assembleRelease
+      - name: Verify Debug and unsigned Release APK integrity
+        run: |
+          bash .github/scripts/verify-apk.sh apps/android-native/app/build/outputs/apk/debug/app-debug.apk --signed
+          bash .github/scripts/verify-apk.sh apps/android-native/app/build/outputs/apk/release/app-release-unsigned.apk --unsigned
+
+  android-emulator:
+    name: Android emulator (${{ matrix.fixture }})
+    needs: route
+    if: >-
+      (needs.route.outputs.android == 'focused' || needs.route.outputs.android == 'full')
+      && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.run_emulators != false))
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        fixture: ${{ fromJSON(needs.route.outputs.android_profiles) }}
+    env:
+      PF_TEST_PROFILE: ${{ matrix.fixture }}
+      PF_CAMERA_TRACK_BUDGET: ${{ inputs.camera_track_budget || 'qualified' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Free disk space for Android emulator
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc
+          df -h "$HOME"
+      - uses: ./.github/actions/setup-android-ci
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+      - name: Install server dependencies
+        run: pnpm --filter '@pocketfamily/server...' install --frozen-lockfile
+      - name: Build server
+        run: pnpm --filter '@pocketfamily/server...' build
+      - name: Install Chromium dependencies for camera-direct profile
+        if: matrix.fixture == 'camera-direct'
+        run: |
+          pnpm install --frozen-lockfile
+          command -v google-chrome || command -v google-chrome-stable
+      - name: Ensure FFmpeg with required codecs
+        run: bash .github/scripts/prepare-ffmpeg.sh
+      - name: Enable KVM for Android emulator
+        run: |
+          test -e /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          test -w /dev/kvm
+      - name: Run instrumentation profile on Android API 35
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disk-size: 3G
+          pre-emulator-launch-script: |
+            df -h "$HOME" "$ANDROID_HOME"
+            test "$(df -Pk "$HOME" | awk 'NR == 2 {print $4}')" -ge 8388608
+          emulator-boot-timeout: 600
+          disable-animations: true
+          emulator-options: -no-window -no-snapshot -no-boot-anim -gpu swiftshader_indirect -camera-front emulated -camera-back none
+          script: bash apps/android-native/ci/run-real-stack.sh
+
+  docker-smoke:
+    name: Docker multi-arch build & smoke test
+    needs: route
+    if: >-
+      needs.route.outputs.docker == 'true'
+      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install image inspection tools
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install --no-install-recommends -y jq skopeo
+      - name: Build and smoke test linux/amd64 and linux/arm64 images
+        env:
+          RETAIN_CANDIDATE: 'false'
+        run: bash .github/scripts/docker-build-smoke.sh
+
+  ci-summary:
+    name: CI status gate
+    needs: [route, web, android-build, android-emulator, docker-smoke]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check required job outcomes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_EMULATORS: ${{ inputs.run_emulators }}
+          ROUTE: ${{ needs.route.result }}
+          WANT_WEB: ${{ needs.route.outputs.web }}
+          WEB: ${{ needs.web.result }}
+          WANT_ANDROID: ${{ needs.route.outputs.android }}
+          ANDROID_BUILD: ${{ needs.android-build.result }}
+          ANDROID_EMU: ${{ needs.android-emulator.result }}
+          WANT_DOCKER: ${{ needs.route.outputs.docker }}
+          DOCKER: ${{ needs.docker-smoke.result }}
+        run: |
+          if [[ "$ROUTE" != success ]]; then
+            echo '::error::CI path routing failed or was cancelled.'
+            exit 1
+          fi
+          check() {
+            case "$2:$3" in
+              true:success) echo "$1: passed" ;;
+              false:skipped) echo "$1: skipped (not affected)" ;;
+              *) echo "::error::$1 did not finish as planned (wanted=$2, result=$3)"; exit 1 ;;
+            esac
+          }
+          check "Web & Server" "$WANT_WEB" "$WEB"
+
+          want_android_build=false
+          if [[ "$WANT_ANDROID" == focused || "$WANT_ANDROID" == full ]]; then
+            want_android_build=true
+          fi
+          check "Android build" "$want_android_build" "$ANDROID_BUILD"
+
+          want_android_emu=false
+          if [[ "$want_android_build" == true ]] && [[ "$EVENT_NAME" == pull_request || ( "$EVENT_NAME" == workflow_dispatch && "$RUN_EMULATORS" != false ) ]]; then
+            want_android_emu=true
+          fi
+          check "Android emulator" "$want_android_emu" "$ANDROID_EMU"
+
+          want_docker_job=false
+          if [[ "$WANT_DOCKER" == true ]] && [[ "$EVENT_NAME" == push || "$EVENT_NAME" == workflow_dispatch ]]; then
+            want_docker_job=true
+          fi
+          check "Docker smoke" "$want_docker_job" "$DOCKER"

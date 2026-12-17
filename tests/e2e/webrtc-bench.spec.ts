@@ -19,7 +19,7 @@ interface MockMediaMtxHandle {
 /**
  * Starts a local MediaMTX-compatible WHIP/WHEP HTTP server backed by a real headless
  * Chromium WebRTC peer page (`peerHostPage`), enabling genuine ICE + DTLS + SRTP
- * H.264/Opus media transfer in E2E tests without touching production NAS.
+ * H.264/Opus media transfer in E2E tests against an isolated local mock server.
  */
 async function startMockMediaMtxBridge(
   peerHostPage: Page,

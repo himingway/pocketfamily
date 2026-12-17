@@ -470,12 +470,12 @@ describe("M6 Reliability Hardening — Transaction, FSM, Concurrency, GC & Secur
       for (const badEndpoint of [
         "http://fcm.googleapis.com/fcm/send/abc",
         "https://127.0.0.1/internal",
-        "https://192.168.50.10/nas",
+        "https://192.168.50.10/internal",
         "https://10.0.0.1/secret",
         "https://[::1]/loopback",
         "https://localhost/admin",
         "https://mediamtx:9997/v3/paths/list",
-        "https://nas.local/push",
+        "https://server.local/push",
         "https://user:pass@fcm.googleapis.com/push",
         "https://fcm.googleapis.com:8443/push",
       ]) {

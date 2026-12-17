@@ -1,4 +1,4 @@
-// Only used on the disposable Android emulator CI runner, never by the app or NAS.
+// Local UDP fault-injection helper for Android emulator CI only.
 import { spawn } from "node:child_process";
 import dgram from "node:dgram";
 import { timingSafeEqual } from "node:crypto";

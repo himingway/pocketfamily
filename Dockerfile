@@ -1,5 +1,5 @@
-# Cross-platform runtime. BuildKit and the smoke-test binfmt are pinned in CI.
-# The build stage runs on the host; the runtime stage makes no target-arch RUNs.
+# Multi-arch production runtime (linux/amd64, linux/arm64).
+# Build stage executes on the host platform; runtime stage runs as non-root UID 1000.
 ARG NODE_BASE=docker.io/library/node:26-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818
 
 FROM --platform=$BUILDPLATFORM ${NODE_BASE} AS build
@@ -29,6 +29,9 @@ RUN pnpm --filter @pocketfamily/shared build \
  && cp -r /workspace/apps/web/dist /prod/app/public
 
 FROM ${NODE_BASE} AS runtime
+LABEL org.opencontainers.image.title="PocketFamily" \
+      org.opencontainers.image.description="Self-hosted family audio/video call and live camera streaming server" \
+      org.opencontainers.image.licenses="MIT"
 WORKDIR /app
 COPY --from=build --chown=1000:1000 /prod/app/ /app/
 ENV NODE_ENV=production \

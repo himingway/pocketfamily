@@ -1,0 +1,111 @@
+# PocketFamily MediaMTX 配置模板（适用于 bluenviron/mediamtx:1.22.1）
+# 使用方式：复制本文件为 deploy/mediamtx.yml，并替换所有 CHANGE_ME_* 密码与外网主机地址。
+# 切勿将包含真实密码的 deploy/mediamtx.yml 提交到 Git 仓库。
+
+logLevel: info
+authMethod: internal
+
+authInternalUsers:
+  # 控制面 API 轮询与异常会话清理（仅限 API 权限）
+  - user: pf-api
+    pass: CHANGE_ME_MEDIAMTX_API_PASS
+    permissions:
+      - action: api
+
+  # Pocket 4 / 外置相机推流账号（仅限 live/pocket4 发布）
+  - user: pf-pocket4-pub
+    pass: CHANGE_ME_POCKET4_PUB_PASS
+    permissions:
+      - action: publish
+        path: live/pocket4
+
+  # Pocket 4 观看账号（仅限 live/pocket4 读取）
+  - user: pf-pocket4-read
+    pass: CHANGE_ME_POCKET4_READ_PASS
+    permissions:
+      - action: read
+        path: live/pocket4
+
+  # 语音通话：dad 角色发布 / 读取
+  - user: pf-dad-pub
+    pass: CHANGE_ME_DAD_PUB_PASS
+    permissions:
+      - action: publish
+        path: call/dad
+  - user: pf-dad-read
+    pass: CHANGE_ME_DAD_READ_PASS
+    permissions:
+      - action: read
+        path: call/dad
+
+  # 语音通话：home 角色发布 / 读取
+  - user: pf-home-pub
+    pass: CHANGE_ME_HOME_PUB_PASS
+    permissions:
+      - action: publish
+        path: call/home
+  - user: pf-home-read
+    pass: CHANGE_ME_HOME_READ_PASS
+    permissions:
+      - action: read
+        path: call/home
+
+  # 可选：通话中手机视频流（若启用，请在 deploy/.env 中同步配置 MTX_CAMERA_*）
+  - user: pf-cam-dad-pub
+    pass: CHANGE_ME_CAM_DAD_PUB_PASS
+    permissions:
+      - action: publish
+        path: camera/dad
+  - user: pf-cam-dad-read
+    pass: CHANGE_ME_CAM_DAD_READ_PASS
+    permissions:
+      - action: read
+        path: camera/dad
+  - user: pf-cam-home-pub
+    pass: CHANGE_ME_CAM_HOME_PUB_PASS
+    permissions:
+      - action: publish
+        path: camera/home
+  - user: pf-cam-home-read
+    pass: CHANGE_ME_CAM_HOME_READ_PASS
+    permissions:
+      - action: read
+        path: camera/home
+
+# 仅在 Docker 内网监听，由 PocketFamily 服务端代理鉴权，不直接暴露给公网
+api: true
+apiAddress: :9997
+
+# 若使用 Pocket 4 等外置设备通过 RTMP/RTMPS 推流，请按需开启并配置 TLS 证书
+rtmp: false
+rtsp: false
+hls: false
+srt: false
+moq: false
+
+webrtc: true
+webrtcAddress: :8889
+webrtcLocalUDPAddress: :8189
+webrtcIPsFromInterfaces: true
+
+# 公网或 NAT 后部署时，填入客户端可直连的服务器公网 IP 或域名：
+# webrtcAdditionalHosts: [your.example.com]
+
+# 复杂 NAT / 移动网络环境下可按需配置 STUN/TURN：
+# webrtcICEServers2:
+#   - url: stun:stun.example.com:3478
+
+# 提高移动端摄像头首次建链容错（MediaMTX v1.22.1 默认 2s，移动端 Camera2 启动偏慢时建议 12s）
+webrtcTrackGatherTimeout: 12s
+
+paths:
+  live/pocket4:
+    source: publisher
+  call/dad:
+    source: publisher
+  call/home:
+    source: publisher
+  camera/dad:
+    source: publisher
+  camera/home:
+    source: publisher

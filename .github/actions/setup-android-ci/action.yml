@@ -1,5 +1,5 @@
-name: Set up the pinned Android CI toolchain
-description: Install Java 17 and the pinned SDK command-line and build tools for disposable CI.
+name: Set up Android toolchain
+description: Install Java 17 and the pinned Android SDK command-line and build tools.
 runs:
   using: composite
   steps:

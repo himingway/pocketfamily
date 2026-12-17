@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Used only by a disposable GitHub-hosted runner. No access to the user's NAS.
+# Local isolated test stack for Android emulator CI (no external servers required).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 base="$PWD/apps/android-native/ci"

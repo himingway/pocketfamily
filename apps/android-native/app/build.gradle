@@ -3,18 +3,79 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 repositories { google(); mavenCentral() }
+
+def resolveConfig = { String propName, String envName ->
+    def propVal = providers.gradleProperty(propName).orNull?.trim()
+    if (propVal) return propVal
+    def envVal = providers.environmentVariable(envName).orNull?.trim()
+    return envVal ? envVal : null
+}
+
 def fixtureRes = providers.gradleProperty('pfFixtureRes').orNull
+def releaseVersionName = resolveConfig('pfVersionName', 'PF_VERSION_NAME') ?: '0.2.0'
+def rawVersionCode = resolveConfig('pfVersionCode', 'PF_VERSION_CODE')
+def releaseVersionCode = rawVersionCode ? Integer.parseInt(rawVersionCode) : 20099
+if (releaseVersionCode <= 0) {
+    throw new GradleException("pfVersionCode / PF_VERSION_CODE must be a positive integer, got: ${rawVersionCode}")
+}
+
+def signingStoreFile = resolveConfig('pfSigningStoreFile', 'PF_SIGNING_STORE_FILE')
+def signingStorePassword = resolveConfig('pfSigningStorePassword', 'PF_SIGNING_STORE_PASSWORD')
+def signingKeyAlias = resolveConfig('pfSigningKeyAlias', 'PF_SIGNING_KEY_ALIAS')
+def signingKeyPassword = resolveConfig('pfSigningKeyPassword', 'PF_SIGNING_KEY_PASSWORD')
+def signingValues = [signingStoreFile, signingStorePassword, signingKeyAlias, signingKeyPassword]
+def hasAnySigning = signingValues.any { it != null }
+def hasCompleteSigning = signingValues.every { it != null }
+if (hasAnySigning && !hasCompleteSigning) {
+    throw new GradleException(
+        'Incomplete Android release signing configuration. Provide all four of: ' +
+        'PF_SIGNING_STORE_FILE, PF_SIGNING_STORE_PASSWORD, PF_SIGNING_KEY_ALIAS, PF_SIGNING_KEY_PASSWORD ' +
+        '(or the corresponding -PpfSigning* Gradle properties).'
+    )
+}
+def resolvedKeystoreFile = null
+if (hasCompleteSigning) {
+    def candidate = new File(signingStoreFile)
+    resolvedKeystoreFile = candidate.isAbsolute() ? candidate : rootProject.file(signingStoreFile)
+    if (!resolvedKeystoreFile.isFile()) {
+        throw new GradleException("Android release keystore file not found: ${resolvedKeystoreFile}")
+    }
+}
+
 android {
-    if (fixtureRes != null) {
-        buildTypes {
+    if (hasCompleteSigning) {
+        signingConfigs {
+            release {
+                storeFile resolvedKeystoreFile
+                storePassword signingStorePassword
+                keyAlias signingKeyAlias
+                keyPassword signingKeyPassword
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            if (hasCompleteSigning) {
+                signingConfig signingConfigs.release
+            }
+        }
+        if (fixtureRes != null) {
             fixture {
                 initWith debug
                 applicationIdSuffix '.fixture'
                 matchingFallbacks = ['debug']
             }
         }
+    }
+    if (fixtureRes != null) {
         testBuildType = 'fixture'
         sourceSets.fixture.res.srcDir(fixtureRes)
+    }
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
     }
     sourceSets.androidTest.java.srcDir('../ci/androidTest/java')
     namespace = 'com.pocketfamily.nativeapp'
@@ -24,8 +85,8 @@ android {
         minSdk = 28
         targetSdk = 36
         testInstrumentationRunner = 'androidx.test.runner.AndroidJUnitRunner'
-        versionCode = 1
-        versionName = '0.2.0-dev'
+        versionCode = releaseVersionCode
+        versionName = releaseVersionName
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

@@ -1,0 +1,345 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'SemVer tag to release or dry-run (e.g. v0.2.0; optional when dry_run=true)'
+        type: string
+        default: ''
+      dry_run:
+        description: 'Build and verify all release artifacts without publishing to GHCR or GitHub Releases'
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Validate release metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      docker_tags: ${{ steps.meta.outputs.docker_tags }}
+      publish: ${{ steps.mode.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Determine release tag and publish mode
+        id: mode
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            tag="$REF_NAME"
+            publish="true"
+          else
+            if [[ "$INPUT_DRY_RUN" == "true" ]]; then
+              publish="false"
+              if [[ -n "$INPUT_TAG" ]]; then
+                tag="$INPUT_TAG"
+              elif [[ "$REF_TYPE" == "tag" ]]; then
+                tag="$REF_NAME"
+              else
+                tag="v0.0.0-dryrun"
+              fi
+            else
+              publish="true"
+              if [[ -n "$INPUT_TAG" ]]; then
+                tag="$INPUT_TAG"
+              elif [[ "$REF_TYPE" == "tag" ]]; then
+                tag="$REF_NAME"
+              else
+                echo "::error::Publishing via workflow_dispatch requires a SemVer tag ref or tag input."
+                exit 1
+              fi
+              tag_commit=$(git rev-parse "refs/tags/${tag}^{commit}" 2>/dev/null || true)
+              if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+                echo "::error::Git tag '$tag' must already exist and point to the checked-out commit ($GITHUB_SHA)."
+                exit 1
+              fi
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $tag (publish=$publish)"
+      - name: Parse and validate SemVer metadata
+        id: meta
+        run: python3 -B .github/scripts/parse-release-version.py "${{ steps.mode.outputs.tag }}" "$GITHUB_SHA"
+
+  verify-web:
+    name: Verify Web & Server
+    needs: prepare
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck monorepo
+        run: pnpm typecheck
+      - name: Run unit tests
+        run: pnpm test
+      - name: Build server and web
+        run: pnpm build
+      - name: Verify server CLI
+        run: node apps/server/dist/cli.js --help
+
+  docker-release:
+    name: Build & publish multi-arch Docker image
+    needs: [prepare, verify-web]
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      image_repo: ${{ steps.push.outputs.image_repo || steps.build_meta.outputs.image_repo }}
+      image_digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install image inspection tools
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install --no-install-recommends -y jq skopeo
+      - name: Derive GHCR image path
+        id: build_meta
+        run: |
+          repo_lower=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          echo "image_repo=ghcr.io/${repo_lower}" >> "$GITHUB_OUTPUT"
+      - name: Build and smoke test linux/amd64 and linux/arm64 images
+        id: build
+        env:
+          IMAGE_VERSION: ${{ needs.prepare.outputs.version }}
+          IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          RETAIN_CANDIDATE: ${{ needs.prepare.outputs.publish }}
+        run: bash .github/scripts/docker-build-smoke.sh
+      - name: Publish multi-arch image to GHCR
+        id: push
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ARCHIVE: ${{ steps.build.outputs.archive }}
+          RELEASE_CHECKSUM: ${{ steps.build.outputs.checksum }}
+          RELEASE_DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE_TAGS: ${{ needs.prepare.outputs.docker_tags }}
+        run: bash .github/scripts/ghcr-push.sh
+      - name: Clean up local OCI candidate
+        if: always()
+        env:
+          RELEASE_ARCHIVE: ${{ steps.build.outputs.archive }}
+        run: |
+          if [[ "$RELEASE_ARCHIVE" == "$RUNNER_TEMP"/pf-docker.*/image.tar ]]; then
+            rm -f -- "$RELEASE_ARCHIVE"
+            rmdir -- "$(dirname "$RELEASE_ARCHIVE")" 2>/dev/null || true
+          fi
+
+  android-release:
+    name: Build Android Release APK
+    needs: prepare
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      signed: ${{ steps.apk.outputs.signed }}
+      apk_name: ${{ steps.apk.outputs.apk_name }}
+      apk_sha256: ${{ steps.apk.outputs.apk_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-android-ci
+      - name: Run JVM tests, build and verify Android Release APK
+        id: apk
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          PF_VERSION_NAME: ${{ needs.prepare.outputs.version }}
+          PF_VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          signed=false
+          keystore=""
+          cleanup() {
+            if [[ -n "$keystore" && -f "$keystore" ]]; then
+              rm -f -- "$keystore"
+            fi
+          }
+          trap cleanup EXIT
+
+          set_count=0
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -n "${!var:-}" ]]; then
+              set_count=$((set_count + 1))
+            fi
+          done
+
+          if [[ "$set_count" -gt 0 && "$set_count" -lt 4 ]]; then
+            echo "::error::Android signing secrets are partially configured ($set_count/4). Provide all four of ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD, or leave all four unset."
+            exit 1
+          fi
+
+          if [[ "$set_count" -eq 4 ]]; then
+            keystore="$RUNNER_TEMP/pf-release.keystore"
+            umask 077
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode >"$keystore"
+            export PF_SIGNING_STORE_FILE="$keystore"
+            export PF_SIGNING_STORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+            export PF_SIGNING_KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            export PF_SIGNING_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
+            signed=true
+            echo "Android release signing enabled."
+          else
+            echo "::notice::Android signing secrets are not configured; building an unsigned Release APK."
+          fi
+
+          apps/android-native/gradlew -p apps/android-native --no-daemon --console plain \
+            :nativecall:test :rtcandroid:testDebugUnitTest :app:assembleRelease
+
+          mkdir -p dist-release
+          if [[ "$signed" == true ]]; then
+            raw_apk="apps/android-native/app/build/outputs/apk/release/app-release.apk"
+            bash .github/scripts/verify-apk.sh "$raw_apk" --signed
+            apk_name="pocketfamily-android-${RELEASE_TAG}.apk"
+          else
+            raw_apk="apps/android-native/app/build/outputs/apk/release/app-release-unsigned.apk"
+            bash .github/scripts/verify-apk.sh "$raw_apk" --unsigned
+            apk_name="pocketfamily-android-${RELEASE_TAG}-unsigned.apk"
+          fi
+
+          cp "$raw_apk" "dist-release/$apk_name"
+          (cd dist-release && sha256sum "$apk_name" > SHA256SUMS.txt)
+          apk_sha256=$(awk '{print $1}' dist-release/SHA256SUMS.txt)
+          {
+            echo "signed=$signed"
+            echo "apk_name=$apk_name"
+            echo "apk_sha256=$apk_sha256"
+          } >> "$GITHUB_OUTPUT"
+      - name: Stage release APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-release-apk
+          path: dist-release/
+          retention-days: 1
+
+  github-release:
+    name: Create GitHub Release
+    needs: [prepare, verify-web, docker-release, android-release]
+    if: needs.prepare.outputs.publish == 'true'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download staged Android release files
+        uses: actions/download-artifact@v8
+        with:
+          name: android-release-apk
+          path: dist-release
+      - name: Verify staged APK checksum
+        run: (cd dist-release && sha256sum -c SHA256SUMS.txt)
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          IMAGE_REPO: ${{ needs.docker-release.outputs.image_repo }}
+          IMAGE_DIGEST: ${{ needs.docker-release.outputs.image_digest }}
+          DOCKER_TAGS: ${{ needs.prepare.outputs.docker_tags }}
+          APK_NAME: ${{ needs.android-release.outputs.apk_name }}
+          APK_SIGNED: ${{ needs.android-release.outputs.signed }}
+          APK_SHA256: ${{ needs.android-release.outputs.apk_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ "$APK_SIGNED" == "true" ]]; then
+            apk_status="已正式签名（可直接安装）"
+          else
+            apk_status="未签名（仓库尚未配置 Android 签名 Secrets，安装前需自行使用 apksigner 签名）"
+          fi
+
+          cat > release-notes.md <<EOF
+          ## 容器镜像（GHCR）
+
+          支持 \`linux/amd64\` 与 \`linux/arm64\` 多架构运行：
+
+          \`\`\`sh
+          docker pull ${IMAGE_REPO}:${TAG}
+          # 或按不可变 Digest 拉取：
+          docker pull ${IMAGE_REPO}@${IMAGE_DIGEST}
+          \`\`\`
+
+          - **已发布标签**：\`${DOCKER_TAGS}\`
+          - **镜像 Digest**：\`${IMAGE_DIGEST}\`
+
+          ## Android 客户端
+
+          - **安装包**：\`${APK_NAME}\`
+          - **签名状态**：${apk_status}
+          - **SHA-256**：\`${APK_SHA256}\`
+          EOF
+
+          auto_notes=$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$TAG" --jq '.body' 2>/dev/null || true)
+          if [[ -n "$auto_notes" ]]; then
+            printf '\n## 变更记录\n\n%s\n' "$auto_notes" >> release-notes.md
+          fi
+
+          prerelease_args=()
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            prerelease_args+=(--prerelease)
+          fi
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-release/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --notes-file release-notes.md ${prerelease_args[@]+"${prerelease_args[@]}"} --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist-release/* \
+              --title "PocketFamily ${TAG}" \
+              --notes-file release-notes.md \
+              --verify-tag \
+              --repo "$GITHUB_REPOSITORY" \
+              ${prerelease_args[@]+"${prerelease_args[@]}"}
+          fi

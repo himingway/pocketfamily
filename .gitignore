@@ -7,13 +7,20 @@ dist/
 build/
 coverage/
 
-# Environment & secrets (NEVER commit real credentials)
+# Environment & secrets (NEVER commit real credentials or signing keys)
 .env
 .env.*
 !.env.example
+deploy/.env
+deploy/mediamtx.yml
+!deploy/.env.example
+!deploy/mediamtx.example.yml
 *.pem
 *.key
 *.crt
+*.p12
+*.jks
+*.keystore
 *.db
 *.db-wal
 *.db-shm
@@ -25,6 +32,8 @@ coverage/
 *.log
 .DS_Store
 Thumbs.db
+__pycache__/
+*.pyc
 
 # Test artifacts
 playwright-report/

@@ -19,7 +19,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.webrtc.*;
 
-/** Emulator test: no public STUN, no NAS, no stored recording, no assertion on listening quality. */
+/** Emulator test: no public STUN, no external server, no stored recording, no assertion on listening quality. */
 @RunWith(AndroidJUnit4.class)
 public final class NativeAudioLoopbackTest {
     @Rule public final GrantPermissionRule microphone = GrantPermissionRule.grant(Manifest.permission.RECORD_AUDIO);

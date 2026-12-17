@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export LC_ALL=C
-progress() { printf '%s\n' "$1" >"${PF_CI_PROGRESS_FILE:?}"; }
 
 has_required_codecs() {
   local encoders codec
@@ -12,20 +11,16 @@ has_required_codecs() {
   done
 }
 
-progress ffmpeg-host-check
 if has_required_codecs; then
-  progress ffmpeg-host-ready
+  echo "FFmpeg: hosted binary provides all required codecs (libx264, libx265, libopus)."
   exit 0
 fi
 
-# Use the standard distro packages when the runner image has no usable binary.
-# Bound slow mirror waits; never proceed without the exact required encoders.
-progress ffmpeg-apt-update
+echo "FFmpeg: installing distro package with required encoders..."
 timeout --kill-after=10s 180s sudo apt-get update -o Acquire::Retries=2 \
   -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
-progress ffmpeg-apt-install
 timeout --kill-after=10s 240s sudo apt-get install --no-install-recommends -y \
   -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 ffmpeg
-progress ffmpeg-fallback-check
+
 has_required_codecs
-progress ffmpeg-fallback-ready
+echo "FFmpeg: apt package provides all required codecs (libx264, libx265, libopus)."
