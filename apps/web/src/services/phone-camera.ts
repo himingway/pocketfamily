@@ -3,7 +3,8 @@ import { WhipPublisher } from "@pocketfamily/rtc-core";
 export type PhoneCameraError = "not-configured" | "no-route" | "denied" | "failed";
 export type PhoneCameraFacing = "user" | "environment";
 export type PhoneCameraPublisherEvents = {
-  stream: (stream: MediaStream) => void;
+  stream: (stream: MediaStream, facing: PhoneCameraFacing | null) => void;
+  ready?: (ready: boolean) => void;
   connected: () => void;
   error: (error: PhoneCameraError) => void;
 };
@@ -42,7 +43,8 @@ export class PhoneCameraPublisher {
   private flipping = false;
   private closed = false;
   private released = false;
-  private facing: PhoneCameraFacing = "user";
+  private facing: PhoneCameraFacing | null = null;
+  private requestedFacing: PhoneCameraFacing = "user";
   private stream: MediaStream | null = null;
   private activeTrack: MediaStreamTrack | null = null;
   private onTrackEnded: (() => void) | null = null;
@@ -56,7 +58,7 @@ export class PhoneCameraPublisher {
     private readonly events: PhoneCameraPublisherEvents,
   ) {}
 
-  get currentFacing(): PhoneCameraFacing {
+  get currentFacing(): PhoneCameraFacing | null {
     return this.facing;
   }
 
@@ -70,49 +72,66 @@ export class PhoneCameraPublisher {
   }
 
   async flip(): Promise<PhoneCameraFacing | null> {
-    if (!this.live() || this.opening || this.flipping || !this.publisher || !navigator.mediaDevices?.getUserMedia) {
-      return null;
-    }
-    const previousFacing = this.facing;
-    const nextFacing: PhoneCameraFacing = previousFacing === "user" ? "environment" : "user";
+    const pub = this.publisher;
+    const pc = pub?.peerConnection;
+    if (!this.live() || this.opening || this.flipping || !pub || !pc || pub.lifecycleState !== "connected" ||
+        !navigator.mediaDevices?.getUserMedia) return null;
+    const sameSender = () => pub.peerConnection === pc && pub.lifecycleState === "connected";
+    const previous = this.facing ?? this.requestedFacing;
+    let target: PhoneCameraFacing = previous === "user" ? "environment" : "user";
     this.flipping = true;
     try {
-      await this.publisher.replaceVideoTrack(null);
+      // Single-camera phones may require releasing the device before opening its
+      // other lens. Never release the last good stream before WHIP owns a sender.
+      const detached = await pub.replaceVideoTrack(null);
+      if (!this.live()) { this.close(); return null; }
+      if (!detached) return null;
+      if (!sameSender()) {
+        // A replacement PC is negotiating from the original (still live) stream.
+        // If the same PC instead left ready state, never leave its sender detached.
+        if (pub.peerConnection === pc) this.fail("failed");
+        return null;
+      }
       this.stopLocalTrack();
 
       let captured: MediaStream;
-      let resolvedFacing = nextFacing;
       try {
-        captured = await this.captureCamera(nextFacing);
+        captured = await this.captureCamera(target);
       } catch {
-        if (!this.live()) return null;
-        captured = await this.captureCamera(previousFacing);
-        resolvedFacing = previousFacing;
+        if (!this.live()) { this.close(); return null; }
+        if (!sameSender()) { this.fail("failed"); return null; }
+        target = previous;
+        captured = await this.captureCamera(target);
       }
-
-      if (!this.live()) {
+      if (!this.live() || !sameSender()) {
         captured.getTracks().forEach((track) => track.stop());
-        this.close();
-        return null;
-      }
-
-      const videoTrack = this.bindSingleVideoTrack(captured);
-      if (!videoTrack) {
         this.fail("failed");
         return null;
       }
-      this.facing = resolvedFacing;
-      this.stream = captured;
-      await this.publisher.replaceVideoTrack(videoTrack);
-      this.events.stream(captured);
-      return resolvedFacing;
+
+      this.stream = captured; // close() owns this capture, including during replaceTrack().
+      const track = this.bindSingleVideoTrack(captured);
+      if (!track || !await pub.replaceVideoTrack(track) || !this.live() || !sameSender()) {
+        this.fail("failed");
+        return null;
+      }
+      this.reportStream(captured, track, target);
+      return this.facing;
     } catch {
-      if (this.live()) this.fail("failed");
+      this.fail("failed");
       return null;
     } finally {
       this.flipping = false;
       if (this.closed) this.releaseOnce();
     }
+  }
+
+  private reportStream(stream: MediaStream, track: MediaStreamTrack, requested: PhoneCameraFacing): void {
+    // facingMode is a preference: a single-camera phone may return the same lens.
+    const actual = track.getSettings?.().facingMode;
+    this.facing = actual === "user" || actual === "environment" ? actual : null;
+    this.requestedFacing = requested;
+    this.events.stream(stream, this.facing);
   }
 
   private async captureCamera(facingMode: PhoneCameraFacing): Promise<MediaStream> {
@@ -174,19 +193,20 @@ export class PhoneCameraPublisher {
 
     try {
       if (!this.live() || !navigator.mediaDevices?.getUserMedia) { this.fail("failed"); return; }
-      const captured = await this.captureCamera(this.facing);
+      const captured = await this.captureCamera(this.requestedFacing);
       if (!this.live()) {
         captured.getTracks().forEach((track) => track.stop());
         this.close();
         return;
       }
+      this.stream = captured;
       const videoTrack = this.bindSingleVideoTrack(captured);
       if (!videoTrack) {
         this.fail("failed");
         return;
       }
-      this.stream = captured;
-      this.events.stream(this.stream);
+      this.reportStream(captured, videoTrack, this.requestedFacing);
+      if (!this.live()) { this.close(); return; }
       this.publisher = new WhipPublisher({
         endpointUrl: this.endpoint,
         getStream: () => this.live() ? this.stream : null,
@@ -197,6 +217,7 @@ export class PhoneCameraPublisher {
         httpTimeoutMs: 8_000,
         fetchImpl: this.wireFetch,
         deleteOnPageHide: true,
+        onStateChange: (state) => { if (this.live()) this.events.ready?.(state === "connected"); },
         onConnected: () => { if (this.live()) this.events.connected(); },
         onError: ({ willRetry }) => { if (!willRetry) this.fail("failed"); },
       });

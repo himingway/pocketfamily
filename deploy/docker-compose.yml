@@ -4,9 +4,12 @@ services:
     restart: unless-stopped
     volumes:
       - ./mediamtx.yml:/mediamtx.yml:ro
+    environment:
+      # MediaMTX 从监听地址取得 ICE 候选端口；必须与 Docker 映射一致。
+      MTX_WEBRTCLOCALUDPADDRESS: ":${MEDIAMTX_WEBRTC_UDP_PORT:-8189}"
     ports:
-      # WebRTC ICE/SRTP 媒体传输端口（需在防火墙/路由器放行 UDP）
-      - "${MEDIAMTX_WEBRTC_UDP_PORT:-8189}:8189/udp"
+      # WebRTC ICE/SRTP：容器、宿主机和公网路由均使用同一 UDP 端口。
+      - "${MEDIAMTX_WEBRTC_UDP_PORT:-8189}:${MEDIAMTX_WEBRTC_UDP_PORT:-8189}/udp"
       # 如需外置设备通过 RTMP/RTMPS 推流，可按需取消注释对应端口：
       # - "1935:1935/tcp"
       # - "1936:1936/tcp"

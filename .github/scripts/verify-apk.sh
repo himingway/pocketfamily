@@ -3,7 +3,7 @@ set -euo pipefail
 export LC_ALL=C
 
 if [[ $# -ne 2 ]]; then
-  echo "Usage: $0 <apk-path> <--signed|--unsigned>" >&2
+  echo "Usage: $0 <apk-path> <--signed|--unsigned|--release-signed>" >&2
   exit 2
 fi
 
@@ -11,8 +11,8 @@ apk=$1
 mode=$2
 expected_id="com.pocketfamily.nativeapp"
 
-if [[ "$mode" != "--signed" && "$mode" != "--unsigned" ]]; then
-  echo "ERROR: Mode must be --signed or --unsigned, got: $mode" >&2
+if [[ "$mode" != "--signed" && "$mode" != "--release-signed" && "$mode" != "--unsigned" ]]; then
+  echo "ERROR: Mode must be --signed, --unsigned or --release-signed, got: $mode" >&2
   exit 2
 fi
 
@@ -30,10 +30,24 @@ if [[ "$app_id" != "$expected_id" ]]; then
   exit 1
 fi
 
-version_name=$("$apkanalyzer" manifest version-name "$apk" 2>/dev/null || echo "unknown")
-version_code=$("$apkanalyzer" manifest version-code "$apk" 2>/dev/null || echo "unknown")
+version_name=$("$apkanalyzer" manifest version-name "$apk")
+version_code=$("$apkanalyzer" manifest version-code "$apk")
+if [[ -n "${PF_VERSION_NAME:-}" || -n "${PF_VERSION_CODE:-}" || "$mode" == "--release-signed" ]]; then
+  [[ "$version_name" == "${PF_VERSION_NAME:?expected release versionName is required}" &&
+     "$version_code" == "${PF_VERSION_CODE:?expected release versionCode is required}" ]] || {
+    echo 'ERROR: APK manifest version does not match requested release.' >&2; exit 1;
+  }
+fi
 
-if [[ "$mode" == "--signed" ]]; then
+if [[ "$mode" == "--release-signed" ]]; then
+  # Pinned to the signer of the published v0.1.1 APK (see docs/release.md).
+  expected_cert=8c205c7c9d7ef806bbc62103b850ff6dac5449066307378ca8d2014b87e93fe5
+  certs=$("$apksigner" verify --print-certs "$apk")
+  digests=$(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]{64})$/\1/p' <<<"$certs")
+  [[ "${digests,,}" == "$expected_cert" ]] || {
+    echo 'ERROR: APK signer differs from the published PocketFamily upgrade identity.' >&2; exit 1;
+  }
+elif [[ "$mode" == "--signed" ]]; then
   "$apksigner" verify "$apk"
 else
   if "$apksigner" verify "$apk" >/dev/null 2>&1; then

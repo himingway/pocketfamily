@@ -47,9 +47,17 @@ for tag in "${tags[@]}"; do
   if [[ -z "$primary_tag" ]]; then
     primary_tag="$tag"
   fi
+  # Immutable/version tags are processed first. Re-read registry state before
+  # each moving alias; concurrent Release workflows are also serialized globally.
+  if [[ "$tag" == latest || "$tag" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    skopeo list-tags --tls-verify=true --authfile "$auth" "$target" >"$scratch/tags.json"
+    jq -er '.Tags[]' "$scratch/tags.json" | python3 -B .github/scripts/check-release-order.py "$primary_tag"
+  fi
   echo "Publishing ${image_repo}:${tag} ..."
   skopeo copy --all --preserve-digests --dest-tls-verify=true \
     --dest-authfile "$auth" "oci-archive:$RELEASE_ARCHIVE" "${target}:${tag}"
+  skopeo inspect --raw --tls-verify=true --authfile "$auth" "${target}:${tag}" >"$raw"
+  [[ "$(manifest_digest)" == "$RELEASE_DIGEST" ]] || die "Remote tag ${tag} digest mismatch."
 done
 
 skopeo inspect --raw --tls-verify=true --authfile "$auth" "${target}:${primary_tag}" >"$raw"

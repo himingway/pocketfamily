@@ -8,6 +8,7 @@ const props = withDefaults(
   defineProps<{
     pocket4Primary?: boolean;
     legacyVideoActive?: boolean;
+    canPromote?: boolean;
     controlsHidden?: boolean;
   }>(),
   {
@@ -20,6 +21,8 @@ const props = withDefaults(
 const emit = defineEmits<{
   stageActive: [active: boolean];
   stageTap: [];
+  promote: [];
+  videoUnavailable: [];
 }>();
 
 const store = useAppStore();
@@ -30,7 +33,8 @@ const opened = ref(false);
 const playing = ref(false);
 const sharing = ref(false);
 const flipping = ref(false);
-const localFacing = ref<PhoneCameraFacing>("user");
+const flipReady = ref(false);
+const localFacing = ref<PhoneCameraFacing | null>(null);
 const peerFill = ref(false);
 const status = ref("");
 const shareStatus = ref("");
@@ -76,6 +80,7 @@ function closeReader() {
   frameWatch = null;
   opened.value = false;
   playing.value = false;
+  emit("videoUnavailable");
   peerFill.value = false;
   if (video.value) {
     video.value.pause();
@@ -89,7 +94,8 @@ function closePublisher() {
   publisher = null;
   sharing.value = false;
   flipping.value = false;
-  localFacing.value = "user";
+  flipReady.value = false;
+  localFacing.value = null;
   localStream.value = null;
   if (localVideo.value) localVideo.value.srcObject = null;
   previous?.close();
@@ -151,7 +157,16 @@ function toggleVideo() {
           "未能开启本机摄像头，语音仍可使用。";
   };
   const source = store.createPhoneCameraPublisher({
-    stream: (stream) => { if (publisher === source) localStream.value = stream; },
+    stream: (stream, facing) => {
+      if (publisher !== source) return;
+      localStream.value = stream;
+      localFacing.value = facing;
+    },
+    ready: (ready) => {
+      if (publisher !== source) return;
+      flipReady.value = ready;
+      if (!ready) shareStatus.value = "正在连接本机摄像头…";
+    },
     connected: () => { if (publisher === source) shareStatus.value = "正在发送本机画面"; },
     error: (reason) => { if (publisher === source) fail(reason); },
   });
@@ -161,7 +176,8 @@ function toggleVideo() {
   }
   publisher = source;
   sharing.value = true;
-  localFacing.value = "user";
+  flipReady.value = false;
+  localFacing.value = null;
   shareStatus.value = "正在连接本机摄像头…";
   startReading();
   source.start();
@@ -169,21 +185,20 @@ function toggleVideo() {
 
 async function flipLocalCamera() {
   const active = publisher;
-  if (!active || flipping.value) return;
+  if (!active || !flipReady.value || flipping.value) return;
   flipping.value = true;
   try {
-    const next = await active.flip();
-    if (next && publisher === active) {
-      localFacing.value = next;
-    }
+    await active.flip();
   } finally {
-    flipping.value = false;
+    if (publisher === active) flipping.value = false;
   }
 }
 
 function handlePeerVideoClick() {
   if (peerTakesMainStage.value) {
     emit("stageTap");
+  } else if (playing.value && props.canPromote) {
+    emit("promote");
   }
 }
 
@@ -246,6 +261,11 @@ onBeforeUnmount(() => {
     ref="video"
     data-testid="peer-phone-video"
     :class="peerVideoClass"
+    :role="playing && canPromote ? 'button' : undefined"
+    :tabindex="playing && canPromote ? 0 : undefined"
+    :aria-label="playing && canPromote ? '放大对方手机画面' : undefined"
+    @keydown.enter.prevent="handlePeerVideoClick"
+    @keydown.space.prevent="handlePeerVideoClick"
     autoplay
     muted
     playsinline
@@ -271,7 +291,7 @@ onBeforeUnmount(() => {
     <button
       type="button"
       aria-label="翻转手机摄像头"
-      :disabled="flipping"
+      :disabled="flipping || !flipReady"
       class="absolute bottom-1.5 right-1.5 w-7 h-7 rounded-full bg-black/60 text-white backdrop-blur-md flex items-center justify-center active:scale-90 transition disabled:opacity-50"
       @click.stop="flipLocalCamera()"
     >

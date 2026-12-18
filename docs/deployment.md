@@ -62,6 +62,7 @@ PocketFamily 通过内网请求 MediaMTX，客户端本身永远不会获得 Med
 
 - **手机摄像头路径默认关闭**：只有同时为对应角色配置了 `PUBLISH` 与 `READ` 账号，且两者用户名不同时，服务端才会开启 `/api/rtc/{whip,whep}/camera/{dad,home}` 路由。切勿复用语音账号或 API 账号。
 - **`webrtcTrackGatherTimeout: 12s`**：模板默认将该项设为 `12s`（MediaMTX v1.22.1 官方默认值为 `2s`），以兼容移动端摄像头首次采集建链较慢的场景。
+- **自定义媒体端口**：在 `deploy/.env` 设置 `MEDIAMTX_WEBRTC_UDP_PORT`。Compose 会用同一个端口配置 MediaMTX UDP 监听（也是 ICE 候选端口）和 Docker 端口映射。防火墙和路由器也要放行并转发同号 UDP；不要只改 Docker 宿主机侧。修改后重新创建 MediaMTX 容器。
 - **公网 / NAT 地址**：如果服务端部署在 NAT 后或公网主机上，请在 `deploy/mediamtx.yml` 中配置 `webrtcAdditionalHosts`（填入公网 IP 或域名），并在需要穿透严格对称 NAT 时配置 `webrtcICEServers2`（STUN/TURN）。
 
 ## 3. 启动服务与健康检查
@@ -140,4 +141,4 @@ docker compose exec pocketfamily node dist/cli.js invite --role home --hours 24
   1. 确认 `deploy/.env` 中已完整配置 4 个 `MTX_CAMERA_{DAD|HOME}_*` 环境变量，且 publish 与 read 用户名不同；
   2. 确认 `deploy/mediamtx.yml` 中存在 `camera/dad`、`camera/home` 路径及对应账号权限；
   3. 检查 `deploy/mediamtx.yml` 是否已配置 `webrtcTrackGatherTimeout: 12s`。
-- **信令正常但媒体无声/黑屏**：检查防火墙是否放行 `8189/udp`，并确认 `mediamtx.yml` 中的 `webrtcAdditionalHosts` 是否填写了客户端可达的外网地址。
+- **信令正常但媒体无声/黑屏**：检查防火墙是否放行 `MEDIAMTX_WEBRTC_UDP_PORT` 对应的 UDP 端口（默认 `8189/udp`），并确认 `mediamtx.yml` 中的 `webrtcAdditionalHosts` 是否填写了客户端可达的外网地址。

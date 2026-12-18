@@ -9,6 +9,7 @@ import android.app.NotificationManager;
 import android.app.UiAutomation;
 import android.content.Context;
 import android.content.res.Configuration;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
@@ -40,6 +41,7 @@ import okhttp3.RequestBody;
 import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.webrtc.SurfaceViewRenderer;
 
 /** No voice call or capture grants. Observe the real foreground view and isolated MediaMTX. */
 @RunWith(AndroidJUnit4.class)
@@ -162,10 +164,27 @@ public final class PocketWatchTest {
         assertFalse(button(app, "结束 / 拒接", false));
         checkUnchangedPreview(app, originalUi.get(), original.get(), viewer);
 
+        // Keep the real WHEP session playing. The fixture sends fixed-size frames, so drive
+        // its renderer's resolution notification to model a source changing rotation in-place.
+        signalDecoderRotation(app, 90);
+        await("Portrait video must release the auto landscape lock without leaving fullscreen", 12,
+                () -> !landscape(app) && button(app, "横屏", false) && coversUsableWindow(app));
+        app.onActivity(a -> assertEquals(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, a.getRequestedOrientation()));
+        checkUnchangedPreview(app, originalUi.get(), original.get(), viewer, 3.0 / 4.0);
+        signalDecoderRotation(app, 0);
+        await("Returning wide video must reacquire automatic landscape", 12,
+                () -> landscape(app) && button(app, "竖屏", false) && coversUsableWindow(app));
+        checkUnchangedPreview(app, originalUi.get(), original.get(), viewer);
+
         tapVisibleControl(app, "竖屏");
         await("Rotate control switches fullscreen to portrait", 12,
                 () -> !landscape(app) && button(app, "横屏", false) && coversUsableWindow(app));
         checkUnchangedPreview(app, originalUi.get(), original.get(), viewer);
+
+        signalDecoderRotation(app, 90);
+        signalDecoderRotation(app, 0);
+        app.onActivity(a -> assertEquals("A later wide video must not undo manual portrait",
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, a.getRequestedOrientation()));
 
         tapVisibleControl(app, "横屏");
         await("Rotate control switches fullscreen back to landscape", 12,
@@ -189,8 +208,21 @@ public final class PocketWatchTest {
         noCapture();
     }
 
+    private static void signalDecoderRotation(ActivityScenario<MainActivity> app, int rotation) {
+        app.onActivity(activity -> {
+            SurfaceViewRenderer surface = activity.getWindow().getDecorView().findViewWithTag("native_pocket_surface");
+            surface.onFrameResolutionChanged(320, 240, rotation);
+        });
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+    }
+
     private void checkUnchangedPreview(ActivityScenario<MainActivity> app, MainActivity originalActivity,
             SurfaceView originalSurface, int viewer) throws Exception {
+        checkUnchangedPreview(app, originalActivity, originalSurface, viewer, 4.0 / 3.0);
+    }
+
+    private void checkUnchangedPreview(ActivityScenario<MainActivity> app, MainActivity originalActivity,
+            SurfaceView originalSurface, int viewer, double expectedAspect) throws Exception {
         app.onActivity(current -> {
             assertSame("Display change must not recreate the Activity", originalActivity, current);
             assertSame("Display change must not replace the renderer", originalSurface,
@@ -198,7 +230,7 @@ public final class PocketWatchTest {
         });
         movingSurface(app);
         Rect bounds = surfaceSize(app);
-        assertEquals("Keep the 4:3 test feed's aspect ratio", 4.0 / 3.0, (double) bounds.width() / bounds.height(), .08);
+        assertEquals("Keep the reported display aspect ratio", expectedAspect, (double) bounds.width() / bounds.height(), .08);
         var state = readState();
         assertEquals("Exactly one established viewer after display change", 1, state.getInt("viewers"));
         assertEquals("Display change must not replace the actual MediaMTX reader", viewer, state.getInt("viewerOrdinal"));

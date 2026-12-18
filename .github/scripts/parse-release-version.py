@@ -14,16 +14,14 @@ TAG_RE = re.compile(
 def prerelease_offset(pre):
     if not pre:
         return 99
-    parts = pre.lower().split(".")
-    kind = parts[0]
-    num = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
-    if kind == "alpha":
-        return 10 + min(num, 29)
-    if kind == "beta":
-        return 40 + min(num, 29)
-    if kind == "rc":
-        return 70 + min(num, 28)
-    return 1
+    match = re.fullmatch(r"(alpha|beta|rc)\.(0|[1-9][0-9]?)", pre)
+    if not match:
+        raise ValueError("Expected exactly alpha.N, beta.N or rc.N (no leading zero)")
+    kind, index = match.groups()
+    start, maximum = {"alpha": (10, 29), "beta": (40, 29), "rc": (70, 28)}[kind]
+    if int(index) > maximum:
+        raise ValueError(f"{kind} prerelease number must be 0..{maximum}")
+    return start + int(index)
 
 
 def parse_release_tag(tag, sha):
@@ -64,7 +62,7 @@ def main():
         print("Usage: parse-release-version.py <tag> <full-sha>", file=sys.stderr)
         return 2
     try:
-        info = parse_release_tag(sys.argv[1].strip(), sys.argv[2].strip())
+        info = parse_release_tag(sys.argv[1], sys.argv[2])
     except ValueError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1

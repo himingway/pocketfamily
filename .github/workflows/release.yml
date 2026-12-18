@@ -15,7 +15,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: pocketfamily-release
   cancel-in-progress: false
 
 defaults:
@@ -35,7 +35,7 @@ jobs:
       version_code: ${{ steps.meta.outputs.version_code }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       docker_tags: ${{ steps.meta.outputs.docker_tags }}
-      publish: ${{ steps.mode.outputs.publish }}
+      publish: ${{ steps.meta.outputs.publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -43,7 +43,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Determine release tag and publish mode
-        id: mode
+        id: meta
         env:
           REF: ${{ github.ref }}
           REF_TYPE: ${{ github.ref_type }}
@@ -61,20 +61,11 @@ jobs:
           if [[ "$INPUT_PUBLISH" == "true" ]]; then
             publish="true"
             if [[ -z "$raw" ]]; then
-              if [[ "$REF_TYPE" == "tag" ]]; then
-                raw="$REF_NAME"
-              else
-                echo "::error::正式发版必须填写 version（例如 v0.2.0）。"
-                exit 1
-              fi
-            fi
-            if [[ "$REF" != "refs/heads/main" && "$REF" != "refs/tags/${raw}" ]]; then
-              echo "::error::正式发版仅允许在 main 分支或对应的目标标签上执行（当前 ref: $REF）。"
+              echo "::error::正式发版必须填写 version（例如 v0.2.0）。"
               exit 1
             fi
-            existing_commit=$(git rev-parse --verify --quiet "refs/tags/${raw}^{commit}" || true)
-            if [[ -n "$existing_commit" && "$existing_commit" != "$GITHUB_SHA" ]]; then
-              echo "::error::标签 ${raw} 已存在且指向其他提交（${existing_commit}），已中止以防覆盖历史版本。"
+            if [[ "$REF" != "refs/heads/main" ]]; then
+              echo "::error::正式发版仅允许从 main 发起。"
               exit 1
             fi
             tag="$raw"
@@ -85,16 +76,13 @@ jobs:
             elif [[ "$REF_TYPE" == "tag" ]]; then
               tag="$REF_NAME"
             else
-              tag="v0.0.0-dryrun"
+              tag="v0.0.0-alpha.0"
             fi
           fi
 
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # INPUT_VERSION is data, never shell source. Only the parser may emit tag outputs.
+          python3 -B .github/scripts/parse-release-version.py "$tag" "$GITHUB_SHA"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
-          echo "Release tag: $tag (publish=$publish, commit=$GITHUB_SHA)"
-      - name: Parse and validate SemVer metadata
-        id: meta
-        run: python3 -B .github/scripts/parse-release-version.py "${{ steps.mode.outputs.tag }}" "$GITHUB_SHA"
 
   verify-web:
     name: Verify Web & Server
@@ -112,16 +100,76 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '26'
+      - name: Verify release script regressions
+        run: python3 -B .github/scripts/test-ci-scripts.py
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Typecheck monorepo
         run: pnpm typecheck
       - name: Run unit tests
-        run: pnpm test
+        run: bash .github/scripts/release-gate.sh web-unit
       - name: Build server and web
         run: pnpm build
       - name: Verify server CLI
         run: node apps/server/dist/cli.js --help
+
+      - name: Install Chromium for Playwright
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Run Playwright E2E tests
+        run: bash .github/scripts/release-gate.sh web-e2e
+
+  android-watch:
+    name: Android watch/fullscreen (exact release commit)
+    needs: prepare
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      PF_TEST_PROFILE: watch-only
+      PF_CAMERA_TRACK_BUDGET: qualified
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Free disk space for Android emulator
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc
+          df -h "$HOME"
+      - uses: ./.github/actions/setup-android-ci
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+      - name: Install server dependencies
+        run: pnpm --filter '@pocketfamily/server...' install --frozen-lockfile
+      - name: Build server
+        run: pnpm --filter '@pocketfamily/server...' build
+      - name: Ensure FFmpeg with required codecs
+        run: bash .github/scripts/prepare-ffmpeg.sh
+      - name: Enable KVM for Android emulator
+        run: |
+          test -e /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          test -w /dev/kvm
+      - name: Run instrumentation profile on Android API 35
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disk-size: 3G
+          pre-emulator-launch-script: |
+            df -h "$HOME" "$ANDROID_HOME"
+            test "$(df -Pk "$HOME" | awk 'NR == 2 {print $4}')" -ge 8388608
+          emulator-boot-timeout: 600
+          disable-animations: true
+          emulator-options: -no-window -no-snapshot -no-boot-anim -gpu swiftshader_indirect -camera-front emulated -camera-back none
+          script: bash .github/scripts/release-gate.sh android-watch
 
   android-build:
     name: Build & verify Android Release APK (unsigned)
@@ -147,8 +195,7 @@ jobs:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
-          apps/android-native/gradlew -p apps/android-native --no-daemon --console plain \
-            :nativecall:test :rtcandroid:testDebugUnitTest :app:assembleRelease
+          bash .github/scripts/release-gate.sh android-build
 
           raw_apk="apps/android-native/app/build/outputs/apk/release/app-release-unsigned.apk"
           bash .github/scripts/verify-apk.sh "$raw_apk" --unsigned
@@ -162,8 +209,8 @@ jobs:
             echo "apk_name=$apk_name"
             echo "apk_sha256=$apk_sha256"
           } >> "$GITHUB_OUTPUT"
-      - name: Stage unsigned APK artifact
-        uses: actions/upload-artifact@v7
+      - name: Stage verified unsigned APK for signing or rehearsal
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: android-release-unsigned
           path: dist-release/
@@ -195,7 +242,7 @@ jobs:
 
   publish:
     name: Publish GHCR image & GitHub Release
-    needs: [prepare, verify-web, android-build]
+    needs: [prepare, verify-web, android-build, android-watch]
     if: needs.prepare.outputs.publish == 'true'
     environment:
       name: release
@@ -209,6 +256,35 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Set up Android toolchain for signed Release APK
+        uses: ./.github/actions/setup-android-ci
+      - name: Download this run's unsigned APK candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: android-release-unsigned
+          path: unsigned-release
+      - name: Check candidate against build job output
+        env:
+          APK_NAME: ${{ needs.android-build.outputs.apk_name }}
+          APK_SHA256: ${{ needs.android-build.outputs.apk_sha256 }}
+          PF_VERSION_NAME: ${{ needs.prepare.outputs.version }}
+          PF_VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+        run: |
+          printf '%s  %s\n' "$APK_SHA256" "unsigned-release/$APK_NAME" | sha256sum -c -
+          bash .github/scripts/verify-apk.sh "unsigned-release/$APK_NAME" --unsigned
+      - name: Sign the verified candidate (no rebuild) and check upgrade identity
+        id: signed_apk
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          PF_VERSION_NAME: ${{ needs.prepare.outputs.version }}
+          PF_VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: bash .github/scripts/release-gate.sh sign-apk
+      - name: Verify signed APK checksum
+        run: (cd dist-release && sha256sum -c SHA256SUMS.txt)
       - name: Install image inspection tools
         run: |
           sudo apt-get update -o Acquire::Retries=3
@@ -220,6 +296,12 @@ jobs:
           IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
           RETAIN_CANDIDATE: 'true'
         run: bash .github/scripts/docker-build-smoke.sh
+      - name: Stage and verify signed APK in a draft Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          APK_NAME: ${{ steps.signed_apk.outputs.apk_name }}
+        run: bash .github/scripts/stage-release.sh
       - name: Publish multi-arch image to GHCR
         id: docker_push
         env:
@@ -229,89 +311,7 @@ jobs:
           RELEASE_DIGEST: ${{ steps.docker_build.outputs.digest }}
           IMAGE_TAGS: ${{ needs.prepare.outputs.docker_tags }}
         run: bash .github/scripts/ghcr-push.sh
-      - name: Clean up local OCI candidate
-        if: always()
-        env:
-          RELEASE_ARCHIVE: ${{ steps.docker_build.outputs.archive }}
-        run: |
-          if [[ "$RELEASE_ARCHIVE" == "$RUNNER_TEMP"/pf-docker.*/image.tar ]]; then
-            rm -f -- "$RELEASE_ARCHIVE"
-            rmdir -- "$(dirname "$RELEASE_ARCHIVE")" 2>/dev/null || true
-          fi
-      - name: Check optional Android signing configuration
-        id: signing
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          set_count=0
-          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
-            if [[ -n "${!var:-}" ]]; then
-              set_count=$((set_count + 1))
-            fi
-          done
-          if [[ "$set_count" -gt 0 && "$set_count" -lt 4 ]]; then
-            echo "::error::Android signing secrets are partially configured ($set_count/4). Provide all four or leave all four unset."
-            exit 1
-          fi
-          if [[ "$set_count" -eq 4 ]]; then
-            echo "signed=true" >> "$GITHUB_OUTPUT"
-            echo "Android signing secrets detected; will publish a signed Release APK."
-          else
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "No Android signing secrets configured; will publish the verified unsigned Release APK."
-          fi
-      - name: Set up Android toolchain for signed Release APK
-        if: steps.signing.outputs.signed == 'true'
-        uses: ./.github/actions/setup-android-ci
-      - name: Build and verify signed Android Release APK
-        id: signed_apk
-        if: steps.signing.outputs.signed == 'true'
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          PF_VERSION_NAME: ${{ needs.prepare.outputs.version }}
-          PF_VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          set -euo pipefail
-          keystore="$RUNNER_TEMP/pf-release.keystore"
-          trap 'rm -f -- "$keystore"' EXIT
-          umask 077
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode >"$keystore"
-
-          export PF_SIGNING_STORE_FILE="$keystore"
-          export PF_SIGNING_STORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
-          export PF_SIGNING_KEY_ALIAS="$ANDROID_KEY_ALIAS"
-          export PF_SIGNING_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
-
-          apps/android-native/gradlew -p apps/android-native --no-daemon --console plain :app:assembleRelease
-          raw_apk="apps/android-native/app/build/outputs/apk/release/app-release.apk"
-          bash .github/scripts/verify-apk.sh "$raw_apk" --signed
-
-          mkdir -p dist-release
-          apk_name="pocketfamily-android-${RELEASE_TAG}.apk"
-          cp "$raw_apk" "dist-release/$apk_name"
-          (cd dist-release && sha256sum "$apk_name" > SHA256SUMS.txt)
-          apk_sha256=$(awk '{print $1}' dist-release/SHA256SUMS.txt)
-          {
-            echo "apk_name=$apk_name"
-            echo "apk_sha256=$apk_sha256"
-          } >> "$GITHUB_OUTPUT"
-      - name: Download staged unsigned Release APK
-        if: steps.signing.outputs.signed != 'true'
-        uses: actions/download-artifact@v8
-        with:
-          name: android-release-unsigned
-          path: dist-release
-      - name: Verify staged APK checksum
-        run: (cd dist-release && sha256sum -c SHA256SUMS.txt)
-      - name: Create or update GitHub Release
+      - name: Publish verified draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -319,17 +319,10 @@ jobs:
           IMAGE_REPO: ${{ steps.docker_push.outputs.image_repo }}
           IMAGE_DIGEST: ${{ steps.docker_push.outputs.image_digest }}
           DOCKER_TAGS: ${{ needs.prepare.outputs.docker_tags }}
-          APK_SIGNED: ${{ steps.signing.outputs.signed }}
-          APK_NAME: ${{ steps.signed_apk.outputs.apk_name || needs.android-build.outputs.apk_name }}
-          APK_SHA256: ${{ steps.signed_apk.outputs.apk_sha256 || needs.android-build.outputs.apk_sha256 }}
+          APK_NAME: ${{ steps.signed_apk.outputs.apk_name }}
+          APK_SHA256: ${{ steps.signed_apk.outputs.apk_sha256 }}
         run: |
           set -euo pipefail
-          if [[ "$APK_SIGNED" == "true" ]]; then
-            apk_status="已正式签名（可直接安装）"
-          else
-            apk_status="未签名（当前未配置 Android 签名密钥，安装前需自行使用 apksigner 签名）"
-          fi
-
           cat > release-notes.md <<EOF
           ## 容器镜像（GHCR）
 
@@ -347,7 +340,7 @@ jobs:
           ## Android 客户端
 
           - **安装包**：\`${APK_NAME}\`
-          - **签名状态**：${apk_status}
+          - **签名状态**：已签名并验证与 v0.1.1 使用同一证书
           - **SHA-256**：\`${APK_SHA256}\`
           EOF
 
@@ -359,19 +352,17 @@ jobs:
             printf '\n## 变更记录\n\n%s\n' "$auto_notes" >> release-notes.md
           fi
 
-          prerelease_args=()
-          if [[ "$IS_PRERELEASE" == "true" ]]; then
-            prerelease_args+=(--prerelease)
-          fi
-
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist-release/* --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$TAG" --notes-file release-notes.md ${prerelease_args[@]+"${prerelease_args[@]}"} --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" dist-release/* \
-              --target "$GITHUB_SHA" \
-              --title "PocketFamily ${TAG}" \
-              --notes-file release-notes.md \
-              --repo "$GITHUB_REPOSITORY" \
-              ${prerelease_args[@]+"${prerelease_args[@]}"}
+          [[ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" == true ]]
+          latest=true
+          if [[ "$IS_PRERELEASE" == true ]]; then latest=false; fi
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false \
+            --prerelease="$IS_PRERELEASE" --latest="$latest" --notes-file release-notes.md
+      - name: Clean up local OCI candidate
+        if: always()
+        env:
+          RELEASE_ARCHIVE: ${{ steps.docker_build.outputs.archive }}
+        run: |
+          if [[ "$RELEASE_ARCHIVE" == "$RUNNER_TEMP"/pf-docker.*/image.tar ]]; then
+            rm -f -- "$RELEASE_ARCHIVE"
+            rmdir -- "$(dirname "$RELEASE_ARCHIVE")" 2>/dev/null || true
           fi
