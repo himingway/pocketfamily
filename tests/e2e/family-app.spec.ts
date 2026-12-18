@@ -817,6 +817,34 @@ test.describe("PocketFamily Full-Stack Real Chromium E2E (apps/web + apps/server
       await expect.poll(() => frames(home), { timeout: 22_000 }).toBe(true);
       expect(mtx.stats.whipPostPaths).toEqual(expect.arrayContaining(["camera/dad", "camera/home"]));
 
+      // Switch the live camera after WHIP is ready; packets and the original voice call keep flowing.
+      const decoded = () => home.getByTestId("peer-phone-video").evaluate(
+        (video: HTMLVideoElement) => video.getVideoPlaybackQuality().totalVideoFrames,
+      );
+      await dad.getByRole("button", { name: "翻转手机摄像头" }).click();
+      await expect.poll(async () => (await samples(dad)).cameraRequests).toBe(2);
+      await expect.poll(async () => (await samples(dad)).liveCameras).toBe(1);
+      const beforeFlipFrames = await decoded();
+      await expect.poll(decoded, { timeout: 10_000 }).toBeGreaterThan(beforeFlipFrames + 5);
+
+      // With both sources live, tap either PiP to make it the big view, without reopening media.
+      mtx.setPocket4Online(true);
+      await home.getByTestId("call-external-mode-btn").click();
+      const pocket = home.getByTestId("call-pocket4-video");
+      const phone = home.getByTestId("peer-phone-video");
+      await expect.poll(() => pocket.evaluate((v: HTMLVideoElement) => v.videoWidth), { timeout: 10_000 }).toBeGreaterThan(0);
+      const stageWidth = (element: typeof phone) => element.evaluate((v) => v.getBoundingClientRect().width);
+      const posts = () => [mtx.stats.whipPostPaths.length, mtx.stats.whepPostPaths.length, mtx.stats.deletedPaths.length];
+      const beforeSwap = posts();
+      await expect.poll(() => stageWidth(phone)).toBeLessThan(viewport.width / 2);
+      await home.getByRole("button", { name: "放大对方手机画面" }).click();
+      await expect.poll(() => stageWidth(phone)).toBeGreaterThan(viewport.width * 0.9);
+      await expect.poll(() => stageWidth(pocket)).toBeLessThan(viewport.width / 2);
+      await home.getByRole("button", { name: "放大 Pocket 4 画面" }).click();
+      await expect.poll(() => stageWidth(pocket)).toBeGreaterThan(viewport.width * 0.9);
+      await expect.poll(() => stageWidth(phone)).toBeLessThan(viewport.width / 2);
+      expect(posts()).toEqual(beforeSwap);
+
       // Turning off dad's camera/view detaches only those video legs. Voice stays live.
       const [beforeDad, beforeHome] = await Promise.all([samples(dad), samples(home)]);
       await dad.getByTestId("phone-video-toggle").click();
@@ -824,7 +852,7 @@ test.describe("PocketFamily Full-Stack Real Chromium E2E (apps/web + apps/server
       await expect.poll(() => mtx.stats.deletedPaths, { timeout: 8_000 }).toEqual(expect.arrayContaining(["camera/dad", "camera/home"]));
       await expect.poll(async () => (await samples(dad)).audioPackets).toBeGreaterThan(beforeDad.audioPackets);
       await expect.poll(async () => (await samples(home)).audioPackets).toBeGreaterThan(beforeHome.audioPackets);
-      expect(await samples(dad)).toMatchObject({ micRequests: 1, cameraRequests: 1, liveCameras: 0 });
+      expect(await samples(dad)).toMatchObject({ micRequests: 1, cameraRequests: 2, liveCameras: 0 });
       expect(await samples(home)).toMatchObject({ micRequests: 1, cameraRequests: 1, liveCameras: 1 });
       expect(mtx.stats.whipPostPaths.filter(p => p.startsWith("call/")).length).toBe(voicePosts);
       expect(mtx.stats.whepPostPaths.filter(p => p.startsWith("call/")).length).toBe(voiceReaders);

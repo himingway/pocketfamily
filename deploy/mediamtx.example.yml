@@ -85,6 +85,7 @@ moq: false
 
 webrtc: true
 webrtcAddress: :8889
+# Compose 用 MEDIAMTX_WEBRTC_UDP_PORT 覆盖此监听端口；独立运行时改这里。
 webrtcLocalUDPAddress: :8189
 webrtcIPsFromInterfaces: true
 

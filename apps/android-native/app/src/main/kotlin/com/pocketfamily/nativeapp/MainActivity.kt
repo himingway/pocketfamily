@@ -112,12 +112,7 @@ class MainActivity : Activity() {
                 if (!requested) setPocketFullscreen(false)
                 updateKeepScreenOn()
             },
-            onVideoOrientationChanged = { landscape ->
-                if (home.expanded && !fullscreenOrientationManual && landscape &&
-                    resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE) {
-                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                }
-            })
+            onVideoOrientationChanged = ::followPocketOrientation)
         home.watchButton.isEnabled = false
         label = home.copy("正在读取本地配对…").apply {
             tag = "native_pairing_status"
@@ -243,11 +238,8 @@ class MainActivity : Activity() {
         if (home.expanded == expanded || (expanded && (!visible || !preview.isWatching))) return
         home.setExpanded(expanded)
         fullscreenOrientationManual = false
-        requestedOrientation = when {
-            expanded && preview.isLandscapeVideo -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            !expanded -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            else -> requestedOrientation
-        }
+        if (expanded) followPocketOrientation(preview.isLandscapeVideo)
+        else requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         styleSystemBars()
         removeFullscreenBack?.invoke()
         removeFullscreenBack = null
@@ -257,6 +249,15 @@ class MainActivity : Activity() {
             dispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
             removeFullscreenBack = { dispatcher.unregisterOnBackInvokedCallback(callback) }
         }
+    }
+
+    private fun followPocketOrientation(landscapeVideo: Boolean) {
+        if (!home.expanded || fullscreenOrientationManual) return
+        // Only wide video needs our lock. On a tall/square frame restore the user's rotation
+        // policy, even if Android hasn't applied the preceding landscape request yet.
+        val target = if (landscapeVideo) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        if (requestedOrientation != target) requestedOrientation = target
     }
 
     private fun toggleFullscreenOrientation() {

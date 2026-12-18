@@ -16,6 +16,7 @@ const localVideoRef = ref<HTMLVideoElement | null>(null);
 const peerVideoRef = ref<HTMLVideoElement | null>(null);
 const pocket4VideoRef = ref<HTMLVideoElement | null>(null);
 const swapExternalPrimary = ref(false);
+const phonePromoted = ref(false);
 const peerPhoneStageActive = ref(false);
 
 // Fullscreen / Immersive state for CallScreen (NEVER uses iOS webkitEnterFullscreen so voice session stays intact)
@@ -43,7 +44,7 @@ const showPocket4Canvas = computed(
 
 const isPocket4Primary = computed(() => {
   if (!showPocket4Canvas.value) return false;
-  return !swapExternalPrimary.value;
+  return !phonePromoted.value && !(swapExternalPrimary.value && store.peerVideoExpected);
 });
 
 const hasAnyVideoStage = computed(
@@ -58,7 +59,8 @@ const modeBadgeText = computed(() => {
 
 const pocket4VideoClass = computed(() => {
   if (!isPocket4Primary.value) {
-    return "absolute top-20 right-4 w-36 aspect-video rounded-2xl object-cover border border-white/25 shadow-lg z-20 cursor-pointer bg-black";
+    const corner = phonePromoted.value ? "left-4" : "right-4";
+    return `absolute top-20 ${corner} w-36 aspect-video rounded-2xl object-cover border border-white/25 shadow-lg z-20 cursor-pointer bg-black`;
   }
   const fit = pocket4Fill.value ? "object-cover" : "object-contain";
   if (rotatedLandscape.value) {
@@ -96,7 +98,8 @@ function handleExternalToggle() {
 
 function handlePocket4VideoClick() {
   if (!isPocket4Primary.value) {
-    swapExternalPrimary.value = !swapExternalPrimary.value;
+    swapExternalPrimary.value = false;
+    phonePromoted.value = false;
     return;
   }
   controlsHidden.value = !controlsHidden.value;
@@ -178,6 +181,13 @@ watch([localVideoRef, peerVideoRef, pocket4VideoRef], () => {
   syncElements();
 });
 
+watch(showPocket4Canvas, (shown) => {
+  if (!shown) {
+    phonePromoted.value = false;
+    swapExternalPrimary.value = false;
+  }
+});
+
 watch(isPocket4Primary, (primary) => {
   if (!primary) {
     rotatedLandscape.value = false;
@@ -218,6 +228,11 @@ onBeforeUnmount(() => {
         playsinline
         muted
         :class="pocket4VideoClass"
+        :role="!isPocket4Primary ? 'button' : undefined"
+        :tabindex="!isPocket4Primary ? 0 : undefined"
+        :aria-label="!isPocket4Primary ? '放大 Pocket 4 画面' : undefined"
+        @keydown.enter.prevent="handlePocket4VideoClick"
+        @keydown.space.prevent="handlePocket4VideoClick"
         @click="handlePocket4VideoClick"
       />
 
@@ -229,7 +244,7 @@ onBeforeUnmount(() => {
         playsinline
         muted
         :class="
-          !store.peerVideoExpected
+          !store.peerVideoExpected || phonePromoted
             ? 'sr-only'
             : isPocket4Primary
               ? controlsHidden
@@ -243,7 +258,10 @@ onBeforeUnmount(() => {
       <!-- Opt-in Bilateral Phone Camera Stage + Floating PiP + Compact Action Pills -->
       <PeerPhoneCamera
         :pocket4-primary="isPocket4Primary"
-        :legacy-video-active="store.peerVideoExpected"
+        :legacy-video-active="store.peerVideoExpected && !phonePromoted"
+        :can-promote="isPocket4Primary"
+        @promote="phonePromoted = true"
+        @video-unavailable="phonePromoted = false"
         :controls-hidden="(isPocket4Primary || peerPhoneStageActive) && controlsHidden"
         @stage-active="peerPhoneStageActive = $event"
         @stage-tap="handlePeerStageTap"

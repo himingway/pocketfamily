@@ -1,5 +1,58 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { WhipPublisherOptions } from "@pocketfamily/rtc-core";
 import { PhoneCameraPublisher } from "../services/phone-camera";
+
+let whip: {
+  options: WhipPublisherOptions;
+  lifecycleState: string;
+  peerConnection: object | null;
+  replaceVideoTrack: ReturnType<typeof vi.fn>;
+  close: ReturnType<typeof vi.fn>;
+};
+vi.mock("@pocketfamily/rtc-core", () => ({
+  WhipPublisher: class {
+    lifecycleState = "connecting";
+    peerConnection: object | null = null;
+    replaceVideoTrack = vi.fn().mockResolvedValue(true);
+    close = vi.fn();
+    constructor(public options: WhipPublisherOptions) { whip = this; }
+    start() { this.options.onStateChange?.("connecting"); }
+  },
+}));
+
+function camera(facingMode?: string) {
+  const track = {
+    kind: "video", readyState: "live", stop: vi.fn(), getSettings: () => ({ facingMode }),
+    addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  };
+  const stream = {
+    getTracks: () => [track], getVideoTracks: () => [track], removeTrack: vi.fn(),
+  } as unknown as MediaStream;
+  return { track, stream };
+}
+
+function pending<T>() {
+  let resolve!: (value: T) => void;
+  const wait = new Promise<T>((ok) => { resolve = ok; });
+  return { wait, resolve };
+}
+
+async function open(capture: ReturnType<typeof vi.fn>, current = () => true) {
+  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: capture } });
+  const events = { stream: vi.fn(), ready: vi.fn(), connected: vi.fn(), error: vi.fn() };
+  const release = vi.fn();
+  const publisher = new PhoneCameraPublisher(endpoint, async () => new Response(null, { status: 204 }),
+    current, release, events);
+  publisher.start();
+  await vi.waitFor(() => expect(events.ready).toHaveBeenCalledWith(false));
+  return { publisher, release, events };
+}
+
+function connected() {
+  whip.peerConnection = {};
+  whip.lifecycleState = "connected";
+  whip.options.onStateChange?.("connected");
+}
 
 const endpoint = "https://disposable.example/api/rtc/whip/camera/home";
 
@@ -45,53 +98,118 @@ describe("foreground phone camera publisher", () => {
     expect(fetch).toHaveBeenCalledOnce();
   });
 
-  it("releases the capture slot cleanly if closed mid-flip", async () => {
-    const firstTrack = {
-      kind: "video",
-      readyState: "live",
-      stop: vi.fn(),
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    } as unknown as MediaStreamTrack;
-    const firstStream = {
-      getTracks: () => [firstTrack],
-      getVideoTracks: () => [firstTrack],
-      removeTrack: vi.fn(),
-    } as unknown as MediaStream;
+  it("preserves the current stream while WHIP OPTIONS is pending or its sender is unavailable", async () => {
+    const first = camera("user");
+    const capture = vi.fn().mockResolvedValue(first.stream);
+    const { publisher, events } = await open(capture);
+    expect(await publisher.flip()).toBeNull();
+    expect(whip.replaceVideoTrack).not.toHaveBeenCalled();
+    connected();
+    expect(events.ready).toHaveBeenLastCalledWith(true);
+    whip.replaceVideoTrack.mockResolvedValue(false);
+    expect(await publisher.flip()).toBeNull();
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(first.track.stop).not.toHaveBeenCalled();
+    expect(whip.options.getStream()).toBe(first.stream);
+    publisher.close();
+  });
 
-    let resolveFlip: (stream: MediaStream) => void = () => {};
-    let calls = 0;
-    const capture = vi.fn(() => {
-      calls += 1;
-      if (calls === 1) return Promise.resolve(firstStream);
-      return new Promise<MediaStream>((resolve) => { resolveFlip = resolve; });
-    });
-    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: capture } });
-    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
-    const release = vi.fn();
-    const publisher = new PhoneCameraPublisher(endpoint, fetch, () => true, release,
-      { stream: vi.fn(), connected: vi.fn(), error: vi.fn() });
-    publisher.start();
-    await vi.waitFor(() => expect(capture).toHaveBeenCalledTimes(1));
+  it.each([false, true])("safely handles a session change while detaching (replacement PC: %s)", async (replaced) => {
+    const first = camera("user");
+    const capture = vi.fn().mockResolvedValue(first.stream);
+    const { publisher, events } = await open(capture);
+    connected();
+    const detach = pending<boolean>();
+    whip.replaceVideoTrack.mockReturnValue(detach.wait);
+    const flip = publisher.flip();
+    if (replaced) whip.peerConnection = {};
+    whip.lifecycleState = "reconnecting";
+    detach.resolve(true);
+    expect(await flip).toBeNull();
+    expect(capture).toHaveBeenCalledOnce();
+    expect(first.track.stop).toHaveBeenCalledTimes(replaced ? 0 : 1);
+    expect(events.error).toHaveBeenCalledTimes(replaced ? 0 : 1);
+    if (replaced) expect(whip.options.getStream()).toBe(first.stream);
+    publisher.close();
+  });
 
-    const replaceVideoTrack = vi.fn().mockResolvedValue(true);
-    const closeWhip = vi.fn();
-    (publisher as unknown as { publisher: { replaceVideoTrack: typeof replaceVideoTrack; close: typeof closeWhip } })
-      .publisher = { replaceVideoTrack, close: closeWhip };
+  it.each(["close", "background"])("does not reopen the device after %s during a pending detach", async (reason) => {
+    const first = camera("user");
+    const capture = vi.fn().mockResolvedValue(first.stream);
+    let current = true;
+    const { publisher, release, events } = await open(capture, () => current);
+    connected();
+    const detach = pending<boolean>();
+    whip.replaceVideoTrack.mockReturnValue(detach.wait);
+    const flip = publisher.flip();
+    if (reason === "close") publisher.close(); else current = false;
+    detach.resolve(true);
+    expect(await flip).toBeNull();
+    expect(capture).toHaveBeenCalledOnce();
+    expect(first.track.stop).toHaveBeenCalledOnce();
+    expect(release).toHaveBeenCalledOnce();
+    expect(events.error).not.toHaveBeenCalled();
+  });
 
-    const flipPromise = publisher.flip();
+  it("stops a late capture and holds the capture slot until disposal when closed mid-flip", async () => {
+    const first = camera("user");
+    const late = camera("environment");
+    const waiting = pending<MediaStream>();
+    const capture = vi.fn().mockResolvedValueOnce(first.stream).mockReturnValueOnce(waiting.wait);
+    const { publisher, release, events } = await open(capture);
+    connected();
+    const flip = publisher.flip();
     await vi.waitFor(() => expect(capture).toHaveBeenCalledTimes(2));
-    expect(capture).toHaveBeenLastCalledWith(expect.objectContaining({
-      audio: false,
-      video: expect.objectContaining({ facingMode: "environment" }),
-    }));
     publisher.close();
     expect(release).not.toHaveBeenCalled();
-
-    const lateStop = vi.fn();
-    resolveFlip({ getTracks: () => [{ stop: lateStop }] } as unknown as MediaStream);
-    expect(await flipPromise).toBeNull();
-    expect(lateStop).toHaveBeenCalledOnce();
+    waiting.resolve(late.stream);
+    expect(await flip).toBeNull();
+    expect(late.track.stop).toHaveBeenCalledOnce();
     expect(release).toHaveBeenCalledOnce();
+    expect(events.stream).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not publish a stale preview if closed during the final replace", async () => {
+    const first = camera("user"), late = camera("environment");
+    const capture = vi.fn().mockResolvedValueOnce(first.stream).mockResolvedValueOnce(late.stream);
+    const { publisher, release, events } = await open(capture);
+    connected();
+    const attach = pending<boolean>();
+    whip.replaceVideoTrack.mockResolvedValueOnce(true).mockReturnValueOnce(attach.wait);
+    const flip = publisher.flip();
+    await vi.waitFor(() => expect(whip.replaceVideoTrack).toHaveBeenCalledTimes(2));
+    publisher.close();
+    expect(late.track.stop).toHaveBeenCalledOnce();
+    attach.resolve(true);
+    expect(await flip).toBeNull();
+    expect(release).toHaveBeenCalledOnce();
+    expect(events.stream).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails only the camera if WHIP loses its sender during capture", async () => {
+    const first = camera("user"), next = camera("environment");
+    const { publisher, events, release } = await open(vi.fn().mockResolvedValueOnce(first.stream).mockResolvedValueOnce(next.stream));
+    connected();
+    whip.replaceVideoTrack.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    expect(await publisher.flip()).toBeNull();
+    expect(first.track.stop).toHaveBeenCalledOnce();
+    expect(next.track.stop).toHaveBeenCalledOnce();
+    expect(events.stream).toHaveBeenCalledTimes(1);
+    expect(events.error).toHaveBeenCalledWith("failed");
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it.each(["environment", undefined])("uses the actual lens for mirroring, not a requested preference (%s)", async (reported) => {
+    const first = camera("environment"), next = camera(reported);
+    const capture = vi.fn().mockResolvedValueOnce(first.stream).mockResolvedValueOnce(next.stream);
+    const { publisher, events } = await open(capture);
+    expect(events.stream).toHaveBeenLastCalledWith(first.stream, "environment");
+    connected();
+    expect(await publisher.flip()).toBe(reported ?? null);
+    expect(capture).toHaveBeenLastCalledWith(expect.objectContaining({
+      audio: false, video: expect.objectContaining({ facingMode: "user" }),
+    }));
+    expect(events.stream).toHaveBeenLastCalledWith(next.stream, reported ?? null);
+    publisher.close();
   });
 });
