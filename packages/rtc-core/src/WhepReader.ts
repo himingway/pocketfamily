@@ -120,6 +120,7 @@ export class WhepReader {
   }
 
   start(): void {
+    this.teardownAttempt(true);
     this.reconnect.arm();
     if (this.options.deleteOnPageHide ?? true) {
       this.installPageHideCleanup();
@@ -141,6 +142,7 @@ export class WhepReader {
     }
     this.log("warn", `Rebuilding WHEP session (${reason})`);
     this.reconnectCount += 1;
+    this.reconnect.resetBackoff();
     this.teardownAttempt(true);
     void this.connectOnce(true);
   }
@@ -342,6 +344,9 @@ export class WhepReader {
     };
 
     const offer = await pc.createOffer();
+    if (this.isStale(myAttempt)) {
+      return "";
+    }
     if (!offer.sdp) {
       throw new Error("Empty local SDP offer");
     }

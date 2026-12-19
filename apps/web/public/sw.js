@@ -40,7 +40,13 @@ self.addEventListener("fetch", (event) => {
       caches.match(req).then((cached) => {
         if (cached) return cached;
         return fetch(req).then((res) => {
-          if (res.ok) {
+          const contentType = res.headers?.get?.("Content-Type") || "";
+          const isHtmlFallback =
+            url.pathname.startsWith("/assets/") &&
+            contentType.toLowerCase().includes("text/html");
+          const statusOk = typeof res.status === "number" ? res.status === 200 : res.ok;
+          const typeOk = !res.type || res.type === "basic";
+          if (res.ok && statusOk && typeOk && !isHtmlFallback) {
             const copy = res.clone();
             caches.open(STATIC_CACHE).then((c) => c.put(req, copy));
           }
@@ -80,13 +86,32 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url) || "/";
+  let targetUrl = "/";
+  try {
+    const raw = (event.notification.data && event.notification.data.url) || "/";
+    const parsed = new URL(raw, self.location.origin);
+    if (
+      parsed.origin === self.location.origin &&
+      (parsed.protocol === "https:" || parsed.protocol === "http:")
+    ) {
+      targetUrl = parsed.href;
+    }
+  } catch {
+    targetUrl = "/";
+  }
 
+  const rootUrl = new URL("/", self.location.origin).href;
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientList) => {
       for (const client of clientList) {
         if ("focus" in client) {
-          client.navigate?.(targetUrl);
+          const shouldNavigate = targetUrl !== rootUrl && client.url !== targetUrl;
+          if (shouldNavigate && typeof client.navigate === "function") {
+            return client
+              .navigate(targetUrl)
+              .then((navClient) => (navClient || client).focus())
+              .catch(() => client.focus());
+          }
           return client.focus();
         }
       }

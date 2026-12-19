@@ -243,6 +243,10 @@ watch(
 );
 
 onBeforeUnmount(() => {
+  if (headerTapTimer !== null) {
+    clearTimeout(headerTapTimer);
+    headerTapTimer = null;
+  }
   previewVideoRef.value?.removeEventListener("webkitendfullscreen", handleWebkitEndFullscreen);
   document.removeEventListener("fullscreenchange", handleFullscreenChange);
   document.removeEventListener("webkitfullscreenchange", handleFullscreenChange);

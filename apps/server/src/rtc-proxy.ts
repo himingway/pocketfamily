@@ -83,6 +83,7 @@ export class RtcSignalingProxy {
   private readonly sessions = new Map<string, TrackedRtcSession>();
   private readonly pathLocks = new Map<string, Promise<void>>();
   private readonly pathGenerations = new Map<string, number>();
+  private readonly terminatingInFlight = new Map<string, Promise<boolean>>();
   private gcTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: RtcProxyOptions) {
@@ -232,6 +233,8 @@ export class RtcSignalingProxy {
       6000,
     );
 
+    await upstreamRes.body?.cancel().catch(() => {});
+
     if (upstreamRes.status === 401) {
       return {
         status: 502,
@@ -371,6 +374,7 @@ export class RtcSignalingProxy {
 
       const rawLocation = upstreamRes.headers.get("location");
       if (!rawLocation) {
+        await upstreamRes.body?.cancel().catch(() => {});
         return {
           status: 502,
           headers: { "Content-Type": "application/json" },
@@ -378,7 +382,27 @@ export class RtcSignalingProxy {
         };
       }
 
-      const upstreamLocation = new URL(rawLocation, upstreamUrl).toString();
+      let resolvedLocation: URL;
+      try {
+        resolvedLocation = new URL(rawLocation, upstreamUrl);
+      } catch {
+        await upstreamRes.body?.cancel().catch(() => {});
+        return {
+          status: 502,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ error: "Media server returned invalid Location header" }),
+        };
+      }
+      if (resolvedLocation.origin !== new URL(this.baseUrl).origin) {
+        await upstreamRes.body?.cancel().catch(() => {});
+        return {
+          status: 502,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ error: "Media server returned cross-origin Location header" }),
+        };
+      }
+
+      const upstreamLocation = resolvedLocation.toString();
       const mediamtxSessionId = upstreamRes.headers.get("id");
       const opaqueId = randomToken(18);
 
@@ -551,7 +575,14 @@ export class RtcSignalingProxy {
    * Clean up all sessions owned by a revoked or preempted device.
    */
   async cleanupDeviceSessions(deviceId: string): Promise<number> {
-    return this.evictSessionsMatching((s) => s.deviceId === deviceId);
+    const count = await this.evictSessionsMatching((s) => s.deviceId === deviceId);
+    const prefix = `whep:${deviceId}:`;
+    for (const key of this.pathGenerations.keys()) {
+      if (key.startsWith(prefix) && !this.pathLocks.has(key)) {
+        this.pathGenerations.delete(key);
+      }
+    }
+    return count;
   }
 
   /**
@@ -612,30 +643,46 @@ export class RtcSignalingProxy {
    * and ONLY remove from tracking map once confirmed (or after bounded GC retries exhaust).
    */
   private async terminateSession(session: TrackedRtcSession, nowMs = Date.now()): Promise<boolean> {
-    session.state = "TERMINATING";
-    const confirmed = await this.terminateUpstreamSession(session);
-    if (confirmed) {
-      this.sessions.delete(session.opaqueId);
-      return true;
+    const existing = this.terminatingInFlight.get(session.opaqueId);
+    if (existing) {
+      return existing;
     }
 
-    session.terminationAttempts += 1;
-    if (session.terminationAttempts >= this.maxGcAttempts) {
+    const run = (async (): Promise<boolean> => {
+      session.state = "TERMINATING";
+      const confirmed = await this.terminateUpstreamSession(session);
+      if (confirmed) {
+        this.sessions.delete(session.opaqueId);
+        return true;
+      }
+
+      session.terminationAttempts += 1;
+      if (session.terminationAttempts >= this.maxGcAttempts) {
+        this.onLog?.(
+          "error",
+          `Dropping RTC session ${session.opaqueId} (${session.streamPath}) after ${session.terminationAttempts} failed upstream teardown attempts`,
+        );
+        this.sessions.delete(session.opaqueId);
+        return false;
+      }
+
+      const backoffMs = Math.min(30_000, 1000 * 2 ** (session.terminationAttempts - 1));
+      session.nextGcAt = nowMs + backoffMs;
       this.onLog?.(
-        "error",
-        `Dropping RTC session ${session.opaqueId} (${session.streamPath}) after ${session.terminationAttempts} failed upstream teardown attempts`,
+        "warn",
+        `Upstream teardown failed for ${session.streamPath} (attempt ${session.terminationAttempts}/${this.maxGcAttempts}); keeping in TERMINATING for GC retry in ${backoffMs}ms`,
       );
-      this.sessions.delete(session.opaqueId);
       return false;
-    }
+    })();
 
-    const backoffMs = Math.min(30_000, 1000 * 2 ** (session.terminationAttempts - 1));
-    session.nextGcAt = nowMs + backoffMs;
-    this.onLog?.(
-      "warn",
-      `Upstream teardown failed for ${session.streamPath} (attempt ${session.terminationAttempts}/${this.maxGcAttempts}); keeping in TERMINATING for GC retry in ${backoffMs}ms`,
-    );
-    return false;
+    this.terminatingInFlight.set(session.opaqueId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.terminatingInFlight.get(session.opaqueId) === run) {
+        this.terminatingInFlight.delete(session.opaqueId);
+      }
+    }
   }
 
   private async terminateUpstreamSession(session: TrackedRtcSession): Promise<boolean> {

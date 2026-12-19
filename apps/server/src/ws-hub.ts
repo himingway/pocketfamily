@@ -50,6 +50,7 @@ export class WsHub {
   private readonly clients = new Map<MemberRole, ConnectedClient>();
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private readonly lastDeviceByRole = new Map<MemberRole, string>();
+  private readonly lastDeviceTouchAt = new Map<string, number>();
 
   constructor(options: WsHubOptions) {
     this.db = options.db;
@@ -109,6 +110,14 @@ export class WsHub {
     this.startHeartbeat();
     socket.on("message", (raw: Buffer | string) => {
       this.handleMessage(entry, raw.toString("utf8"));
+    });
+
+    socket.on("error", () => {
+      try {
+        socket.terminate();
+      } catch {
+        // Ignore socket termination errors
+      }
     });
 
     socket.on("close", () => {
@@ -260,14 +269,20 @@ export class WsHub {
 
     try {
       switch (parsed.type) {
-        case "ping":
-          this.db.touchDevice(client.deviceId);
+        case "ping": {
+          const now = Date.now();
+          const lastTouch = this.lastDeviceTouchAt.get(client.deviceId) ?? 0;
+          if (now - lastTouch >= 30_000) {
+            this.lastDeviceTouchAt.set(client.deviceId, now);
+            this.db.touchDevice(client.deviceId);
+          }
           this.send(client.socket, {
             type: "pong",
-            ts: typeof parsed.ts === "number" ? parsed.ts : Date.now(),
-            serverTime: Date.now(),
+            ts: typeof parsed.ts === "number" ? parsed.ts : now,
+            serverTime: now,
           });
           break;
+        }
 
         case "call:initiate":
           if (!isCallMode(parsed.mode)) {
@@ -372,7 +387,11 @@ export class WsHub {
 
   private send(socket: WebSocket, message: ServerWsMessage): void {
     if (socket.readyState === socket.OPEN) {
-      socket.send(JSON.stringify(message));
+      try {
+        socket.send(JSON.stringify(message));
+      } catch {
+        // Ignore send errors on closing sockets
+      }
     }
   }
 }

@@ -375,6 +375,7 @@ export class CallManager {
     this.clearRingTimer();
     this.clearAllDisconnectTimers();
     this.activeCall = null;
+    this.callAttempt = null;
   }
 
   private requireCall(callId: string): CallSessionSnapshot {

@@ -19,7 +19,7 @@ import org.json.JSONObject
 /** Exactly one refresh POST to the provisioned HTTPS origin. */
 class RefreshHttpGateway(origin: URI) : AuthSession.Gateway {
     private val endpoint: URI
-    private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+    private val http = SharedOkHttp.newBuilder().followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).addNetworkInterceptor(OneShotHttp::intercept)
         .callTimeout(10, TimeUnit.SECONDS).build()
 

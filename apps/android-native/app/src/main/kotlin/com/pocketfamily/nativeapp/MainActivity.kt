@@ -74,6 +74,7 @@ class MainActivity : Activity() {
     private lateinit var cameraButton: Button
     private lateinit var peerCamera: PeerPhoneCameraPanel
     private var routePicker: AlertDialog? = null
+    private var forgetDialog: AlertDialog? = null
     private lateinit var cameraStatus: TextView
 
     private val observer = VoiceCallService.Observer(::render)
@@ -592,15 +593,21 @@ class MainActivity : Activity() {
     }
 
     private fun confirmForget() {
-        AlertDialog.Builder(this).setMessage("只清除此机的配对。不会从服务端撤销其他设备。")
+        if (!visible) return
+        forgetDialog?.dismiss()
+        val dialog = AlertDialog.Builder(this).setMessage("只清除此机的配对。不会从服务端撤销其他设备。")
             .setNegativeButton("取消", null).setPositiveButton("清除") { _, _ ->
                 preview.stop()
                 session?.forget()
-            }.show()
+            }.create()
+        forgetDialog = dialog
+        dialog.setOnDismissListener { if (forgetDialog === dialog) forgetDialog = null }
+        dialog.show()
     }
 
     override fun onStop() {
         routePicker?.dismiss()
+        forgetDialog?.dismiss()
         visible = false
         updateCamera(null)
         preview.stop()

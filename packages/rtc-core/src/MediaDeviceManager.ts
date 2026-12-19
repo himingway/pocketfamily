@@ -128,6 +128,7 @@ export class MediaDeviceManager {
 
   async acquire(capture: CaptureOptions): Promise<MediaStream> {
     this.release();
+    const epoch = this.videoCaptureEpoch;
     if (!this.devices) {
       throw new Error("navigator.mediaDevices is unavailable (HTTPS required)");
     }
@@ -144,6 +145,17 @@ export class MediaDeviceManager {
       },
       video: buildVideoConstraints(capture.preset, facing, false),
     });
+
+    if (epoch !== this.videoCaptureEpoch) {
+      for (const track of stream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore track stop errors
+        }
+      }
+      throw new Error("Media capture cancelled");
+    }
 
     this.stream = stream;
     this.audioMuted = false;

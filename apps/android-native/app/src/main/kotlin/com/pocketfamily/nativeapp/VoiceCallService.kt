@@ -26,6 +26,7 @@ import java.net.URI
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import org.webrtc.VideoSink
 
@@ -142,7 +143,10 @@ class VoiceCallService : Service() {
 
     private val binder = LocalBinder()
     private val main = Handler(Looper.getMainLooper())
-    private val worker = Executors.newSingleThreadScheduledExecutor()
+    // Concrete ScheduledThreadPoolExecutor (not the DelegatedScheduledExecutorService
+    // returned by newSingleThreadScheduledExecutor) so onDestroy can drop stale delayed
+    // tasks via executeExistingDelayedTasksAfterShutdownPolicy.
+    private val worker: ScheduledThreadPoolExecutor = Executors.newScheduledThreadPool(1)
     private lateinit var pairings: PairingRepository
     private var ownerEpoch = 0L
     private var credentials: PairingRepository.Credentials? = null
@@ -214,14 +218,14 @@ class VoiceCallService : Service() {
         val command = intent.getIntExtra(EXTRA_GENERATION, -1)
         if (action == ACTION_BEGIN) {
             if (command != generation) {
-                if (!foreground && !pending) stopSelf(startId)
+                if (!foreground && !pending) abortForegroundStart(startId)
                 return START_NOT_STICKY
             }
             val expectedId = pendingAcceptId
             if (!pending || voice == null || observer == null ||
                 !micPermission() || !eligible(expectedId)) {
                 pending = false
-                if (!foreground) stopSelf(startId)
+                abortForegroundStart(startId)
                 return START_NOT_STICKY
             }
             try {
@@ -254,6 +258,19 @@ class VoiceCallService : Service() {
             }
         } else if (!foreground) stopSelf(startId)
         return START_NOT_STICKY
+    }
+
+    private fun abortForegroundStart(startId: Int) {
+        if (!foreground && micPermission()) {
+            try {
+                val n = notification()
+                if (Build.VERSION.SDK_INT >= 29) {
+                    startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                } else startForeground(NOTIFICATION_ID, n)
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: RuntimeException) { /* platform already rejected FGS start */ }
+        }
+        if (!foreground) stopSelf(startId)
     }
 
     private fun requestCall(expectedId: String?) {
@@ -442,9 +459,10 @@ class VoiceCallService : Service() {
     private fun resetAudioMode() {
         routes?.leave()
         val manager = audio ?: return
-        if (priorAudioMode < 0) return
+        val previous = priorAudioMode
+        if (previous < 0) return
         priorAudioMode = -1
-        try { manager.mode = AudioManager.MODE_NORMAL } catch (_: RuntimeException) { /* already moved away */ }
+        try { manager.mode = previous } catch (_: RuntimeException) { /* already moved away */ }
     }
 
     private fun releasePocket() {
@@ -494,6 +512,7 @@ class VoiceCallService : Service() {
         if (foreground) stopForeground(STOP_FOREGROUND_REMOVE)
         foreground = false
         releaseVoice()
+        worker.executeExistingDelayedTasksAfterShutdownPolicy = false
         worker.schedule(Runnable(worker::shutdown), 1, TimeUnit.SECONDS)
         super.onDestroy()
     }

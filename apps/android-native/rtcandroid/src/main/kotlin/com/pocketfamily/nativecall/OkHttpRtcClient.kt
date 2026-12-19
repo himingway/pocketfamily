@@ -20,7 +20,7 @@ import org.json.JSONObject
 class OkHttpRtcClient @JvmOverloads constructor(
     private val origin: URI,
     private val binding: AuthSession.Binding,
-    builder: OkHttpClient.Builder = OkHttpClient.Builder(),
+    builder: OkHttpClient.Builder = SharedOkHttp.newBuilder(),
 ) : RtcHttpTransport.Http {
     private val client: OkHttpClient
 

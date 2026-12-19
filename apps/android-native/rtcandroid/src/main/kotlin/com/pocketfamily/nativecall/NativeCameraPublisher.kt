@@ -124,16 +124,16 @@ class NativeCameraPublisher(context: Context, pairing: DevicePairing, binding: A
             VideoRtpWatch.State.WAITING -> Unit
         }
         sender.get()?.videoProgress(sample::set)
-        worker.schedule({ watchProgress(session, watch, sample) }, 1, TimeUnit.SECONDS)
+        schedule(1, TimeUnit.SECONDS) { watchProgress(session, watch, sample) }
     }
 
     private fun scheduleDiagnostics() {
         for (delay in longArrayOf(2, 8)) {
-            worker.schedule(diagnostic@{
+            schedule(delay, TimeUnit.SECONDS) diagnostic@{
                 val peer = sender.get()
                 if (closing.get() || peer == null) return@diagnostic
                 peer.inspectVideoSend { stats -> Log.i("PocketFamilyCamera", "captured=${captured.get()} $stats") }
-            }, delay, TimeUnit.SECONDS)
+            }
         }
     }
 
@@ -229,6 +229,13 @@ class NativeCameraPublisher(context: Context, pairing: DevicePairing, binding: A
         try {
             worker.execute(action)
         } catch (_: RejectedExecutionException) { /* no stale reopen */ }
+    }
+
+    private fun schedule(delay: Long, unit: TimeUnit, action: Runnable) {
+        if (closing.get()) return
+        try {
+            worker.schedule(action, delay, unit)
+        } catch (_: RejectedExecutionException) { /* no stale reschedule */ }
     }
 
     override fun close() {

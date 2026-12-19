@@ -33,6 +33,8 @@ export class AudioController {
     lastError: null,
   };
 
+  private attachEpoch = 0;
+
   constructor(options: AudioControllerOptions = {}) {
     this.options = options;
   }
@@ -46,6 +48,7 @@ export class AudioController {
     stream: MediaStream,
     opts: { muted: boolean; mode: AudioPlaybackMode },
   ): Promise<AudioPlaybackState> {
+    const epoch = ++this.attachEpoch;
     const streamChanged = this.attachedEl !== videoEl || this.attachedStream !== stream;
     const modeChanged = this.state.mode !== opts.mode || this.state.muted !== opts.muted;
 
@@ -62,20 +65,23 @@ export class AudioController {
     if (opts.muted || !hasAudio) {
       this.disposeAudioGraph();
       videoEl.muted = true;
-      await this.tryPlay(videoEl, opts.mode, true);
+      await this.tryPlay(videoEl, opts.mode, true, epoch);
       return this.playbackState;
     }
 
     if (opts.mode === "element") {
       this.disposeAudioGraph();
       videoEl.muted = false;
-      await this.tryPlay(videoEl, "element", false);
+      await this.tryPlay(videoEl, "element", false, epoch);
       return this.playbackState;
     }
 
     // Web Audio API routing mode (optional AEC A/B diagnostic path)
     videoEl.muted = true;
-    await this.tryPlay(videoEl, "webaudio", false);
+    await this.tryPlay(videoEl, "webaudio", false, epoch);
+    if (epoch !== this.attachEpoch) {
+      return this.playbackState;
+    }
 
     if (streamChanged || modeChanged || !this.audioCtx) {
       this.disposeAudioGraph();
@@ -88,7 +94,7 @@ export class AudioController {
 
       if (!AudioCtxCtor) {
         videoEl.muted = false;
-        await this.tryPlay(videoEl, "element", false);
+        await this.tryPlay(videoEl, "element", false, epoch);
         return this.playbackState;
       }
 
@@ -102,6 +108,9 @@ export class AudioController {
       try {
         await this.audioCtx.resume();
       } catch (err) {
+        if (epoch !== this.attachEpoch) {
+          return this.playbackState;
+        }
         this.updateState({
           mode: "webaudio",
           muted: false,
@@ -111,6 +120,10 @@ export class AudioController {
         });
         return this.playbackState;
       }
+    }
+
+    if (epoch !== this.attachEpoch) {
+      return this.playbackState;
     }
 
     const suspended = this.audioCtx?.state === "suspended";
@@ -141,6 +154,7 @@ export class AudioController {
   }
 
   detach(): void {
+    this.attachEpoch += 1;
     this.disposeAudioGraph();
     if (this.attachedEl) {
       this.attachedEl.srcObject = null;
@@ -160,9 +174,13 @@ export class AudioController {
     videoEl: HTMLVideoElement,
     mode: AudioPlaybackMode,
     muted: boolean,
+    epoch: number,
   ): Promise<void> {
     try {
       await videoEl.play();
+      if (epoch !== this.attachEpoch) {
+        return;
+      }
       this.updateState({
         mode,
         muted,
@@ -171,6 +189,9 @@ export class AudioController {
         lastError: null,
       });
     } catch (err) {
+      if (epoch !== this.attachEpoch) {
+        return;
+      }
       const name = err instanceof Error ? err.name : "";
       // AbortError happens transiently during stream handoff and is not an autoplay block
       if (name === "AbortError") {

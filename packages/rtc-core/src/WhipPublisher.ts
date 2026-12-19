@@ -125,6 +125,7 @@ export class WhipPublisher {
   }
 
   start(): void {
+    this.teardownAttempt(true);
     this.reconnect.arm();
     if (this.options.deleteOnPageHide ?? true) {
       this.installPageHideCleanup();
@@ -147,6 +148,7 @@ export class WhipPublisher {
     }
     this.log("warn", `Rebuilding WHIP session (${reason})`);
     this.reconnectCount += 1;
+    this.reconnect.resetBackoff();
     this.teardownAttempt(true);
     void this.connectOnce(true);
   }
@@ -423,6 +425,9 @@ export class WhipPublisher {
     };
 
     const offer = await pc.createOffer();
+    if (this.isStale(myAttempt)) {
+      return "";
+    }
     if (!offer.sdp) {
       throw new Error("Empty local SDP offer");
     }
@@ -520,8 +525,9 @@ export class WhipPublisher {
       return;
     }
 
-    const answerSdp = this.options.maxVideoBitrateKbps
-      ? applyVideoBitrateToAnswer(rawAnswerSdp, this.options.maxVideoBitrateKbps)
+    const capKbps = this.videoBitrateCapKbps ?? this.options.maxVideoBitrateKbps;
+    const answerSdp = capKbps
+      ? applyVideoBitrateToAnswer(rawAnswerSdp, capKbps)
       : rawAnswerSdp;
 
     await this.pc.setRemoteDescription({ type: "answer", sdp: answerSdp });

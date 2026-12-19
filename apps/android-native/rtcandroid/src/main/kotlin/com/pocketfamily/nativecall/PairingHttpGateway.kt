@@ -17,7 +17,7 @@ import okhttp3.ResponseBody
 import org.json.JSONObject
 
 /** One invite-code POST to the caller-approved HTTPS origin. No redirected or repeated exchange. */
-class PairingHttpGateway @JvmOverloads constructor(builder: OkHttpClient.Builder = OkHttpClient.Builder()) {
+class PairingHttpGateway @JvmOverloads constructor(builder: OkHttpClient.Builder = SharedOkHttp.newBuilder()) {
     private val http = builder.followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).addNetworkInterceptor(OneShotHttp::intercept)
         .callTimeout(10, TimeUnit.SECONDS).build()

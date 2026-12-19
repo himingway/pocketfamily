@@ -1684,20 +1684,24 @@ export const useAppStore = defineStore("pocketfamily", () => {
       fetchImpl: authedRtcFetch,
       getVideoElement: () => callVideos.pocket4 ?? homePreviewVideoEl,
       onStateChange: (st) => {
+        if (pocket4Session !== session) return;
         streamStates.value.pocket4 = st;
       },
       onStreamReady: (stream) => {
+        if (pocket4Session !== session) return;
         pocket4Stream.value = stream;
         bindPocket4AudioTrackObservers(stream);
         syncPocket4HasAudio();
         attachPocket4Stream();
       },
       onDiagnostics: (snap, sum) => {
+        if (pocket4Session !== session) return;
         snapshots.value.pocket4 = snap;
         summaries.value.pocket4 = sum;
         syncPocket4HasAudio();
       },
       onCircuitBreakerOpen: () => {
+        if (pocket4Session !== session) return;
         weakNetworkNotice.value = "外置高清镜头重连次数过多，点击可手动恢复";
       },
       onLog: (level, msg) => pushLog("pocket4", level, msg),
@@ -1981,7 +1985,11 @@ export const useAppStore = defineStore("pocketfamily", () => {
 
   async function refreshDevices(): Promise<void> {
     if (!isPaired.value) return;
+    const expectedDeviceId = currentDeviceId.value;
     const res = await api.listDevices();
+    if (!isPaired.value || (expectedDeviceId && currentDeviceId.value !== expectedDeviceId)) {
+      return;
+    }
     currentDeviceId.value = res.currentDeviceId;
     devices.value = res.devices;
   }

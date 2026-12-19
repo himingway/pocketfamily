@@ -53,7 +53,7 @@ export class PushService {
       );
       this.enabled = true;
       this.senderFn = async (sub, payload) => {
-        await webpush.sendNotification(sub, payload, { TTL: 60 });
+        await webpush.sendNotification(sub, payload, { TTL: 60, timeout: 5000 });
       };
     } else {
       this.enabled = false;

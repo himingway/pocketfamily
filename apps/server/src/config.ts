@@ -67,17 +67,22 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): ServerC
     throw new Error("ADMIN_SECRET environment variable must be set (min 12 chars)");
   }
 
+  const positiveInt = (raw: string | undefined, fallback: number): number => {
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
+  };
+
   const dataDir = env.DATA_DIR?.trim() || path.resolve(process.cwd(), "data");
   const dbPath = env.DB_PATH?.trim() || path.join(dataDir, "pocketfamily.db");
 
   return {
-    port: Number(env.PORT) || 3000,
+    port: positiveInt(env.PORT, 3000),
     host: env.HOST?.trim() || "0.0.0.0",
     dbPath,
     jwtSecret,
     adminSecret,
-    accessTokenTtlSec: Number(env.ACCESS_TOKEN_TTL_SEC) || 900, // 15 min
-    refreshTokenTtlSec: Number(env.REFRESH_TOKEN_TTL_SEC) || 60 * 60 * 24 * 30, // 30 days
+    accessTokenTtlSec: positiveInt(env.ACCESS_TOKEN_TTL_SEC, 900), // 15 min
+    refreshTokenTtlSec: positiveInt(env.REFRESH_TOKEN_TTL_SEC, 60 * 60 * 24 * 30), // 30 days
     mediamtxWebrtcUrl: (env.MEDIAMTX_WEBRTC_URL?.trim() || "http://mediamtx:8889").replace(
       /\/+$/,
       "",
@@ -110,13 +115,14 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): ServerC
         env.MTX_POCKET4_READ_PASS ?? env.MEDIAMTX_POCKET4_READ_PASS,
       ),
     },
-    callRingTimeoutMs: Number(env.CALL_RING_TIMEOUT_MS) || 45_000,
-    peerDisconnectGraceMs: Number(env.PEER_DISCONNECT_GRACE_MS) || 15_000,
-    activeCallSinglePeerDisconnectGraceMs:
-      Number(env.ACTIVE_CALL_SINGLE_PEER_GRACE_MS) || 2 * 60 * 60 * 1000,
-    bothPeersDisconnectGraceMs:
-      Number(env.BOTH_PEERS_DISCONNECT_GRACE_MS) || 120_000,
-    pocket4PollIntervalMs: Number(env.POCKET4_POLL_INTERVAL_MS) || 3_000,
+    callRingTimeoutMs: positiveInt(env.CALL_RING_TIMEOUT_MS, 45_000),
+    peerDisconnectGraceMs: positiveInt(env.PEER_DISCONNECT_GRACE_MS, 15_000),
+    activeCallSinglePeerDisconnectGraceMs: positiveInt(
+      env.ACTIVE_CALL_SINGLE_PEER_GRACE_MS,
+      2 * 60 * 60 * 1000,
+    ),
+    bothPeersDisconnectGraceMs: positiveInt(env.BOTH_PEERS_DISCONNECT_GRACE_MS, 120_000),
+    pocket4PollIntervalMs: positiveInt(env.POCKET4_POLL_INTERVAL_MS, 3_000),
     vapidPublicKey: env.VAPID_PUBLIC_KEY?.trim() || null,
     vapidPrivateKey: env.VAPID_PRIVATE_KEY?.trim() || null,
     vapidSubject: env.VAPID_SUBJECT?.trim() || "mailto:admin@pocketfamily.local",

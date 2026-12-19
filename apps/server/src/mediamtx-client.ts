@@ -29,6 +29,7 @@ export class MediaMtxApiClient {
   private readonly onLog?: (level: "info" | "warn" | "error", message: string) => void;
 
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private pollInFlight: Promise<Pocket4Status> | null = null;
   private status: Pocket4Status = { online: false, readySince: null };
   private webrtcSessionsBase: "/v3/webrtc/sessions" | "/v3/webrtcsessions" =
     "/v3/webrtc/sessions";
@@ -70,42 +71,58 @@ export class MediaMtxApiClient {
     if (!this.apiUrl) {
       return this.pocket4Status;
     }
-
-    const encodedPath = this.pocket4Path
-      .split("/")
-      .map((seg) => encodeURIComponent(seg))
-      .join("/");
-
-    try {
-      const res = await this.fetchWithTimeout(
-        `${this.apiUrl}/v3/paths/get/${encodedPath}`,
-        { method: "GET", headers: this.authHeader },
-        3000,
-      );
-
-      if (res.status === 404) {
-        this.updateStatus(false, null);
-        return this.pocket4Status;
-      }
-
-      if (!res.ok) {
-        this.onLog?.("warn", `MediaMTX API status check returned HTTP ${res.status}`);
-        return this.pocket4Status;
-      }
-
-      const data = (await res.json()) as {
-        ready?: boolean;
-        readyTime?: string | null;
-      };
-      const online = Boolean(data.ready);
-      const readySince =
-        online && data.readyTime ? Date.parse(data.readyTime) || Date.now() : null;
-      this.updateStatus(online, readySince);
-    } catch (err) {
-      this.onLog?.("warn", `MediaMTX API unreachable: ${String(err)}`);
+    if (this.pollInFlight) {
+      return this.pollInFlight;
     }
 
-    return this.pocket4Status;
+    const run = (async (): Promise<Pocket4Status> => {
+      const encodedPath = this.pocket4Path
+        .split("/")
+        .map((seg) => encodeURIComponent(seg))
+        .join("/");
+
+      try {
+        const res = await this.fetchWithTimeout(
+          `${this.apiUrl}/v3/paths/get/${encodedPath}`,
+          { method: "GET", headers: this.authHeader },
+          3000,
+        );
+
+        if (res.status === 404) {
+          await res.body?.cancel().catch(() => {});
+          this.updateStatus(false, null);
+          return this.pocket4Status;
+        }
+
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          this.onLog?.("warn", `MediaMTX API status check returned HTTP ${res.status}`);
+          return this.pocket4Status;
+        }
+
+        const data = (await res.json()) as {
+          ready?: boolean;
+          readyTime?: string | null;
+        };
+        const online = Boolean(data.ready);
+        const readySince =
+          online && data.readyTime ? Date.parse(data.readyTime) || Date.now() : null;
+        this.updateStatus(online, readySince);
+      } catch (err) {
+        this.onLog?.("warn", `MediaMTX API unreachable: ${String(err)}`);
+      }
+
+      return this.pocket4Status;
+    })();
+
+    this.pollInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.pollInFlight === run) {
+        this.pollInFlight = null;
+      }
+    }
   }
 
   /**
@@ -123,6 +140,7 @@ export class MediaMtxApiClient {
         { method: "POST", headers: this.authHeader },
         3000,
       );
+      await res.body?.cancel().catch(() => {});
       return res.status;
     };
 
@@ -177,9 +195,11 @@ export class MediaMtxApiClient {
           3000,
         );
         if (res.status === 404) {
+          await res.body?.cancel().catch(() => {});
           return false;
         }
         if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
           return null;
         }
         const data = (await res.json()) as {

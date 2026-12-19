@@ -132,6 +132,8 @@ export async function buildServerApp(options: BuildAppOptions): Promise<PocketFa
 
   // Lightweight in-memory sliding-window rate limiter for public auth/admin endpoints
   const rateBuckets = new Map<string, number[]>();
+  const MAX_RATE_BUCKETS = 4096;
+  let lastRateSweepAt = 0;
   const checkRateLimit = (
     req: FastifyRequest,
     reply: FastifyReply,
@@ -146,13 +148,20 @@ export async function buildServerApp(options: BuildAppOptions): Promise<PocketFa
       return false;
     }
     list.push(now);
+    rateBuckets.delete(key);
     rateBuckets.set(key, list);
-    if (rateBuckets.size > 512) {
+    if (rateBuckets.size > 512 && now - lastRateSweepAt >= 15_000) {
+      lastRateSweepAt = now;
       for (const [k, v] of rateBuckets) {
         if (v.every((ts) => now - ts >= 60_000)) {
           rateBuckets.delete(k);
         }
       }
+    }
+    while (rateBuckets.size > MAX_RATE_BUCKETS) {
+      const oldestKey = rateBuckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      rateBuckets.delete(oldestKey);
     }
     return true;
   };
@@ -166,7 +175,9 @@ export async function buildServerApp(options: BuildAppOptions): Promise<PocketFa
     },
   );
 
-  await app.register(fastifyWebsocket);
+  await app.register(fastifyWebsocket, {
+    options: { maxPayload: 16 * 1024 },
+  });
 
   const db = new PocketFamilyDb(config.dbPath);
 

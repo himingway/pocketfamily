@@ -80,7 +80,8 @@ if ! docker buildx build --builder "$builder" --platform linux/amd64,linux/arm64
   die 'Multi-arch Docker build failed.'
 fi
 
-meta=$(python3 -B .github/scripts/inspect-oci.py "$output" "$GITHUB_SHA" "${IMAGE_VERSION:-}") ||
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+meta=$(python3 -B "$SCRIPT_DIR/inspect-oci.py" "$output" "$GITHUB_SHA" "${IMAGE_VERSION:-}") ||
   die 'OCI archive layout or metadata verification failed.'
 digest=$(jq -er '.index' <<<"$meta")
 

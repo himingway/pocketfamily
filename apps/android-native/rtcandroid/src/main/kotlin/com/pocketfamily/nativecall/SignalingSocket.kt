@@ -23,7 +23,7 @@ class SignalingSocket @JvmOverloads constructor(
     private val binding: AuthSession.Binding,
     private val actor: ScheduledExecutorService,
     private val listener: Listener,
-    builder: OkHttpClient.Builder = OkHttpClient.Builder(),
+    builder: OkHttpClient.Builder = SharedOkHttp.newBuilder(),
 ) : AutoCloseable {
     enum class State { CONNECTING, ONLINE, OFFLINE, REPLACED, REVOKED, AUTH_UNAVAILABLE, CLOSED }
     enum class Command(@JvmField val wire: String) {
