@@ -25,7 +25,6 @@ import com.pocketfamily.nativecall.VoiceCallSession
 import java.net.URI
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
-import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import org.webrtc.VideoSink
@@ -143,10 +142,8 @@ class VoiceCallService : Service() {
 
     private val binder = LocalBinder()
     private val main = Handler(Looper.getMainLooper())
-    // Concrete ScheduledThreadPoolExecutor (not the DelegatedScheduledExecutorService
-    // returned by newSingleThreadScheduledExecutor) so onDestroy can drop stale delayed
-    // tasks via executeExistingDelayedTasksAfterShutdownPolicy.
-    private val worker: ScheduledThreadPoolExecutor = Executors.newScheduledThreadPool(1)
+    // onDestroy configures the shutdown policy on the executor itself.
+    private val worker = ScheduledThreadPoolExecutor(1)
     private lateinit var pairings: PairingRepository
     private var ownerEpoch = 0L
     private var credentials: PairingRepository.Credentials? = null
