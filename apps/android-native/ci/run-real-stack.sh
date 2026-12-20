@@ -21,8 +21,22 @@ esac
 case "$profile" in camera-direct) profile=camera;; esac
 scratch=$(mktemp -d "${RUNNER_TEMP:?}/pocketfamily-stack.XXXXXX")
 pids=()
+previous_standby=
 cleanup() {
   local status=$?
+  if [[ -n "${previous_standby:-}" ]]; then
+    if (( status != 0 )); then
+      adb emu gsm status || true
+      echo "SIM state: $(adb shell getprop gsm.sim.state)"
+      adb shell dumpsys telephony.registry | grep -E '^[[:space:]]*mDataConnection(State|NetworkType)=[0-9-]+[[:space:]]*$' || true
+    fi
+    adb shell svc wifi enable >/dev/null || true
+    if [[ "$previous_standby" == null ]]; then
+      adb shell settings delete global mobile_data_always_on >/dev/null || true
+    elif [[ "$previous_standby" == 0 || "$previous_standby" == 1 ]]; then
+      adb shell settings put global mobile_data_always_on "$previous_standby" || true
+    fi
+  fi
   if [[ -n "${camera_sampler:-}" ]]; then kill "$camera_sampler" 2>/dev/null || true; fi
   if [[ -n "${voice_sampler:-}" ]]; then kill "$voice_sampler" 2>/dev/null || true; fi
   if [[ "$status" -ne 0 && -f "$scratch/voice-upstream.log" ]]; then
@@ -49,6 +63,34 @@ cleanup() {
   rm -rf "$scratch"
 }
 trap cleanup EXIT
+
+# Prepare the disposable AVD before pairing: enabling data alone does not
+# register a cold modem or keep cellular active alongside Wi-Fi.
+if [[ "$profile" == handoff ]]; then
+  progress fixture-cellular-preflight
+  [[ "$(adb get-serialno)" =~ ^emulator-[0-9]+$ ]] || {
+    echo 'Handoff setup requires an Android emulator.' >&2; exit 1
+  }
+  previous_standby=$(adb shell settings get global mobile_data_always_on | tr -d '\r')
+  adb shell cmd connectivity airplane-mode disable
+  adb emu gsm voice home
+  adb emu gsm data home
+  adb shell settings put global mobile_data_always_on 1
+  adb shell svc data enable
+  adb shell svc wifi disable
+  # DATA_CONNECTED (2) is a preflight, not the acceptance criterion. The test
+  # still requires CELLULAR+INTERNET, two live round trips and RTP recovery.
+  deadline=$((SECONDS + 90))
+  until adb shell dumpsys telephony.registry |
+      grep -E '^[[:space:]]*mDataConnectionState=2[[:space:]]*$' >/dev/null; do
+    if (( SECONDS >= deadline )); then
+      echo 'No cellular data bearer before handoff; call was not started.' >&2
+      exit 1
+    fi
+    sleep 2
+  done
+  adb shell svc wifi enable
+fi
 
 progress fixture-archive
 archive="$scratch/mediamtx.tar.gz"
